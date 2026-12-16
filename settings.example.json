@@ -1,0 +1,10 @@
+{
+  "my_account": "Name#1234",
+  "list_at_chaos": 2,
+  "maybe_at_chaos": 1,
+  "show_seconds": 12,
+  "position": "top",
+  "text_size": 15,
+  "ask_claude": true,
+  "read_screenshots": false
+}
