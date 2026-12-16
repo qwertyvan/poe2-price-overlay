@@ -28,6 +28,7 @@ import tkinter as tk
 from datetime import datetime
 from pathlib import Path
 
+import hud
 from trade import Trade, TradeError
 
 HERE = Path(__file__).resolve().parent
@@ -48,8 +49,6 @@ try:
 except (OSError, ValueError):
     pass
 STEAM_SHOTS = Path(r"C:\Program Files (x86)\Steam\userdata")  # */760/remote/2694490/screenshots
-
-GREEN, YELLOW, GREY, RED, WHITE, BG = "#5fe07a", "#ffd75e", "#a8a8a8", "#ff7b6b", "#f2f2f2", "#14110e"
 
 user32 = ctypes.windll.user32
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -79,7 +78,8 @@ def read_clipboard():
     return ""
 
 
-def item_name(text):
+def item_title(text):
+    """(name, base type, rarity) from copied item text."""
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
     for i, ln in enumerate(lines):
         if ln.startswith("Rarity:"):
@@ -88,49 +88,59 @@ def item_name(text):
                 if nxt.startswith("---"):
                     break
                 names.append(nxt)
-            return ", ".join(names) or "Item"
-    return "Item"
+            names += ["", ""]
+            return names[0] or "Item", names[1], ln.removeprefix("Rarity:").strip()
+    return "Item", "", "Normal"
+
+
+def kind_of(chaos):
+    if chaos >= CONFIG["list_at_chaos"]:
+        return "sell"
+    return "maybe" if chaos >= CONFIG["maybe_at_chaos"] * 0.95 else "skip"
+
+
+def headline(result):
+    """One line of plain text for the saved list, the shop and Claude."""
+    if result.get("chaos") is None:
+        return result["title"]
+    return f"{result['kind'].upper()}: {hud.number(result['chaos'])} chaos"
 
 
 def verdict(data):
-    """Turn a price check into (headline, colour, detail, unsure)."""
-    sell, maybe = CONFIG["list_at_chaos"], CONFIG["maybe_at_chaos"] * 0.95
+    """Turn a price check into what the overlay shows. "unsure" means Claude should have a look."""
     if "each" in data:
         total = data["each"] * data["count"]
-        colour = GREEN if total >= sell else YELLOW if total >= maybe else GREY
-        return f"{total:.1f} chaos", colour, f"{data['count']} x {data['each']:.2f} chaos each", False
+        detail = f"{data['count']} x {data['each']:.2f} chaos each" if data["count"] > 1 else "Price for one"
+        return {"kind": kind_of(total), "chaos": total, "detail": detail, "unsure": False}
 
     levels = [level for level in data["levels"] if level["listings"]]
     if not levels:
         # Never let Claude price this: without listings it could only make a number up.
-        return "No price found", YELLOW, "Nothing like it is listed. Check the trade site", False
+        return {"kind": "info", "title": "No price found", "detail": "Nothing like it is listed. Check the trade site",
+                "unsure": False}
     # The closest match with enough listings to trust, else the loosest one.
     used = next((level for level in levels if len(level["listings"]) >= 3), levels[-1])
     prices = sorted(x["chaos"] for x in used["listings"])
     value = statistics.median(prices[:5])  # the cheapest few are what a buyer would actually pay
-    detail = f"{used['total']:,} similar, cheapest {prices[0]:.1f} chaos"
-    if value >= sell:
-        head, colour = f"SELL: about {value:.0f} chaos", GREEN
-    elif value >= maybe:
-        head, colour = f"MAYBE: about {value:.1f} chaos", YELLOW
-    else:
-        head, colour = f"SKIP: {value:.1f} chaos", GREY
+    sell, maybe = CONFIG["list_at_chaos"], CONFIG["maybe_at_chaos"] * 0.95
+    result = {"kind": kind_of(value), "chaos": value,
+              "detail": f"{used['total']:,} similar, cheapest {hud.number(prices[0])}"}
     if data["exact"]:
-        return head, colour, detail, len(prices) < 3 and value >= maybe
+        return {**result, "unsure": len(prices) < 3 and value >= maybe}
     closer = [x["chaos"] for level in levels[: levels.index(used)] for x in level["listings"]]
     unsure = max([value, *closer]) >= maybe and (
         used is not data["levels"][0] or used["total"] < 8 or statistics.median(prices) >= max(sell, 2 * value)
         or prices[min(4, len(prices) - 1)] >= max(sell, 4 * prices[0])
     )
-    return head, colour, detail, bool(unsure)
+    return {**result, "unsure": bool(unsure)}
 
 
 def plain_answer(text):
     """Items that need no search at all."""
     if "\nUnidentified" in text:
-        return "Identify it first", YELLOW, "An unidentified item can't be priced"
+        return {"kind": "info", "title": "Identify it first", "detail": "It can't be priced before that"}
     if "Rarity: Normal" in text and not re.search(r"Waystone|Tablet", text):
-        return "SKIP", GREY, "Plain white item"
+        return {"kind": "skip", "title": "Skip", "detail": "Plain white item"}
     return None
 
 
@@ -222,112 +232,149 @@ def screenshots():
     )
 
 
-def ask_claude(text, quick, matches):
-    question = f"ITEM\n{text}\n\nQUICK CHECK\n{quick}\n\nCLOSER MATCHES\n" + (
-        "\n\n".join(matches) or "none found"
-    )
+def ask_claude(text, result, levels):
+    """The same result with Claude's price and reason."""
+    matches = "\n\n".join(describe(levels))
+    question = f"ITEM\n{text}\n\nQUICK CHECK\n{headline(result)}. {result['detail']}\n\nCLOSER MATCHES\n{matches}"
     reply = run_claude(["--system-prompt", CLAUDE_PROMPT], question)
     answer = json.loads(re.search(r"\{.*\}", reply, re.S).group(0))
     price = float(answer["price_chaos"])
-    if price >= CONFIG["list_at_chaos"]:
-        head, colour = f"SELL: list at {price:.0f} chaos", GREEN
-    elif price >= CONFIG["maybe_at_chaos"] * 0.95:
-        head, colour = f"MAYBE: list at {price:.0f} chaos", YELLOW
-    else:
-        head, colour = f"SKIP: {price:.1f} chaos", GREY
-    return head, colour, f"Claude: {str(answer.get('reason', ''))[:90]}"
+    return {**result, "kind": kind_of(price), "chaos": price, "note": f"Claude: {str(answer.get('reason', ''))[:110]}"}
 
 
-def save(name, head, detail, text):
+def save(text, result):
     stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
+    name = ", ".join(n for n in item_title(text)[:2] if n)
+    notes = " | ".join(x for x in (result.get("detail"), result.get("note")) if x)
     with (HERE / "scanned-items.txt").open("a", encoding="utf-8") as f:
-        f.write(f"##### {stamp} | {name} | {head} | {detail}\n{text.strip()}\n\n")
+        f.write(f"##### {stamp} | {name} | {headline(result)} | {notes}\n{text.strip()}\n\n")
+
+
+START = {"name": "Price overlay", "rarity": "Currency", "title": "Copy an item to price it",
+         "detail": "Start it again to turn it off"}
 
 
 class Pricer(threading.Thread):
     def __init__(self, show):
         super().__init__(daemon=True)
-        self.jobs, self.show, self.cache, self.current = queue.Queue(), show, {}, "Item"
+        self.jobs, self.post, self.cache, self.card = queue.Queue(), show, {}, {}
+        self.orbs, self.pictures = {}, {}
         self.trade = Trade(CONFIG["league"], on_wait=self.waiting)
 
+    def show(self, text, result, busy=False):
+        name, base, rarity = item_title(text)
+        card = {"name": name, "base": base, "rarity": rarity, "picture": self.pictures.get(text), "orbs": self.orbs,
+                **result, "busy": busy}
+        chaos, rates = result.get("chaos"), self.trade.memory.get("ids")
+        if chaos and rates:
+            if chaos >= rates["divine"]:
+                card["also"] = (chaos / rates["divine"], "divine")
+            elif chaos < 1:
+                card["also"] = (chaos / rates["exalted"], "exalted")
+        self.card = card
+        self.post(card)
+
     def waiting(self, seconds):
-        self.show(self.current, f"Trade site busy, {seconds}s", YELLOW, "Will retry by itself", sticky=True)
+        if self.card:
+            self.post({**self.card, "kind": "maybe", "chaos": None, "title": f"Trade site busy, {seconds}s",
+                       "detail": "Tries again by itself", "note": None, "busy": True})
 
-    def second_opinion(self, text, name, head, colour, detail, levels):
+    def find_picture(self, text, look_up=False):
+        """Pictures are a nicety: never let a missing one get in the way of a price."""
         try:
-            head, colour, detail = ask_claude(text, f"{head}. {detail}", describe(levels))
-            self.cache[text] = (time.time(), (head, colour, detail))
+            self.orbs = self.orbs or self.trade.orbs()
+            self.pictures[text] = self.pictures.get(text) or self.trade.item_picture(text, look_up)
         except Exception:
-            detail += "\nQuick price only, could be worth more"
-        save(name, head, detail.replace("\n", " "), text)
-        self.show(name, head, colour, detail)
+            pass
+        return self.pictures.get(text)
 
-    def price(self, text, name):
-        self.show(name, "Checking price...", WHITE, "", sticky=True)
+    def second_opinion(self, text, result, levels):
+        try:
+            result = ask_claude(text, result, levels)
+            self.cache[text] = (time.time(), result)
+        except Exception:
+            result = {**result, "note": "Quick price only, could be worth more"}
+        save(text, result)
+        self.finish(text, result)
+        if not self.pictures.get(text) and self.find_picture(text, look_up=True):
+            self.finish(text, result)
+
+    def finish(self, text, result):
+        if self.card.get("text") in (None, text) or not self.card.get("busy"):
+            self.show(text, {**result, "text": text})
+
+    def price(self, text):
+        self.show(text, {"kind": "info", "title": "Checking price", "text": text}, busy=True)
+        if self.find_picture(text):
+            self.show(text, {"kind": "info", "title": "Checking price", "text": text}, busy=True)
         data = self.trade.price(text, CONFIG["my_account"])
-        head, colour, detail, unsure = verdict(data)
-        if unsure and CONFIG["ask_claude"]:
-            self.show(name, head, colour, detail + "\nAsking Claude...", sticky=True)
-            threading.Thread(
-                target=self.second_opinion, args=(text, name, head, colour, detail, data["levels"]), daemon=True
-            ).start()
+        result = {**verdict(data), "text": text}
+        self.find_picture(text)
+        if result["unsure"] and CONFIG["ask_claude"]:
+            self.show(text, {**result, "note": "Asking Claude for a second opinion"}, busy=True)
+            threading.Thread(target=self.second_opinion, args=(text, result, data["levels"]), daemon=True).start()
             return
-        self.cache[text] = (time.time(), (head, colour, detail))
-        save(name, head, detail, text)
-        self.show(name, head, colour, detail)
+        self.cache[text] = (time.time(), result)
+        save(text, result)
+        self.show(text, result)
+        if not self.pictures.get(text) and self.find_picture(text, look_up=True):
+            self.show(text, result)
 
     def run(self):
+        self.find_picture("")  # the orb pictures, so they are ready for the first item
+        if self.orbs.get("chaos") and self.jobs.empty():
+            self.post({**START, "picture": self.orbs["chaos"]})
         while True:
             text = self.jobs.get()
-            name = self.current = item_name(text)
             easy, hit = plain_answer(text), self.cache.get(text)
-            if easy:
-                self.show(name, *easy)
-                save(name, easy[0], easy[2], text)
-            elif hit and time.time() - hit[0] < 900:
-                self.show(name, *hit[1])
-            else:
-                try:
-                    self.price(text, name)
-                except Exception as exc:  # shown to the player, then the next item is tried
-                    save(name, "NOT PRICED", f"{type(exc).__name__}: {exc}"[:160], text)
-                    reason = str(exc) if isinstance(exc, TradeError) else "Something went wrong with this item"
-                    self.show(name, "Couldn't price this", RED, reason[:90])
+            try:
+                if easy:
+                    self.find_picture(text)
+                    self.show(text, easy)
+                    save(text, easy)
+                elif hit and time.time() - hit[0] < 900:
+                    self.show(text, hit[1])
+                else:
+                    self.price(text)
+            except Exception as exc:  # shown to the player, then the next item is tried
+                reason = str(exc) if isinstance(exc, TradeError) else "Something went wrong with this item"
+                failed = {"kind": "error", "title": "Couldn't price this", "detail": reason[:90]}
+                save(text, {**failed, "detail": f"{type(exc).__name__}: {exc}"[:160]})
+                self.show(text, failed)
 
 
 class Overlay:
     def __init__(self):
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)  # sharp on scaled screens
+            dpi = user32.GetDpiForSystem()
+        except (OSError, AttributeError):
+            dpi = 96
         self.root = tk.Tk()
         self.root.withdraw()
         self.root.overrideredirect(True)
-        self.root.configure(bg=BG)
-        self.root.attributes("-topmost", True, "-alpha", 0.92)
-        size = CONFIG["text_size"]
-        pad = tk.Frame(self.root, bg=BG, padx=18, pady=10)
-        pad.pack()
-        self.name = tk.Label(pad, bg=BG, fg=WHITE, font=("Segoe UI", size - 3))
-        self.head = tk.Label(pad, bg=BG, fg=GREEN, font=("Segoe UI", size + 7, "bold"))
-        self.detail = tk.Label(pad, bg=BG, fg=GREY, font=("Segoe UI", size - 4))
-        for w in (self.name, self.head, self.detail):
-            w.pack()
-        self.messages, self.hide_at = queue.Queue(), 0
+        self.root.attributes("-topmost", True)
         self.root.update_idletasks()
-        hwnd = self.hwnd = user32.GetParent(self.root.winfo_id()) or self.root.winfo_id()
+        self.hwnd = user32.GetParent(self.root.winfo_id()) or self.root.winfo_id()
         # Layered, click-through, never takes focus, no taskbar button.
-        style = user32.GetWindowLongW(hwnd, -20) | 0x80000 | 0x20 | 0x8000000 | 0x80
-        user32.SetWindowLongW(hwnd, -20, style)
-        self.pricer = Pricer(self.post)
-        self.pricer.start()
+        style = user32.GetWindowLongW(self.hwnd, -20) | 0x80000 | 0x20 | 0x8000000 | 0x80
+        user32.SetWindowLongW(self.hwnd, -20, style)
+        self.pen = hud.Pen(CONFIG["text_size"] / 15 * dpi / 96)
+        self.cards, self.card, self.canvas = queue.Queue(), None, None
+        self.alpha, self.hide_at, self.next_look = 0.0, 0, 0
+        self.pricer = Pricer(self.cards.put)
         self.seq = user32.GetClipboardSequenceNumber()  # ignore what was there before
-        self.shots, self.next_look = screenshots(), 0
-        self.post("Price overlay is on", "Copy an item to price it", GREEN, "Start it again to turn it off")
+        self.shots = screenshots()
+        self.cards.put(START)
+        self.pricer.start()
         self.tick()
 
-    def post(self, name, head, colour, detail, sticky=False):
-        self.messages.put((name, head, colour, detail, sticky))
-
     def read_shot(self, path):
-        self.post("Screenshot", "Reading the item...", WHITE, "", sticky=True)
+        def say(kind, title, detail="", busy=False):
+            self.cards.put({"name": "Screenshot", "rarity": "Currency", "kind": kind, "title": title,
+                            "detail": detail, "busy": busy})
+
+        say("info", "Reading the item", busy=True)
         try:
             size = -1
             while size != path.stat().st_size:  # wait until Steam has finished writing it
@@ -335,31 +382,32 @@ class Overlay:
                 time.sleep(0.2)
             text = read_screenshot(path)
         except Exception:
-            self.post("Screenshot", "Couldn't read that", RED, "Try once more")
+            say("error", "Couldn't read that", "Try once more")
             return
         if text:
             self.pricer.jobs.put(text)
         else:
-            self.post("Screenshot", "No item found", YELLOW, "Select an item so its text box shows, then try again")
+            say("maybe", "No item found", "Select an item so its box shows, then try again")
+
+    def paint(self):
+        if self.canvas:
+            self.canvas.close()
+        self.canvas = hud.draw(self.card, self.pen, time.time() / 1.8 % 1)
+        self.place()
 
     def place(self):
-        self.root.update_idletasks()
-        w, h = self.root.winfo_reqwidth(), self.root.winfo_reqheight()
+        w, h = self.canvas.width, self.canvas.height
         sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
-        x, y = (sw - w) // 2, 60
+        x, y = (sw - w) // 2, 40
         if CONFIG["position"] == "top-left":
             x = 30
         elif CONFIG["position"] == "top-right":
             x = sw - w - 30
         elif CONFIG["position"] == "bottom":
             y = sh - h - 220
-        self.root.geometry(f"+{x}+{y}")
+        hud.present(self.hwnd, self.canvas, x, y, 255 * self.alpha)
 
-    def tick(self):
-        if STOPFILE.exists():
-            STOPFILE.unlink(missing_ok=True)
-            self.root.destroy()
-            return
+    def look_for_items(self):
         seq = user32.GetClipboardSequenceNumber()
         if seq != self.seq:
             self.seq = seq
@@ -372,24 +420,39 @@ class Overlay:
             for shot in sorted(now - self.shots):
                 threading.Thread(target=self.read_shot, args=(shot,), daemon=True).start()
             self.shots = now
+
+    def tick(self):
+        if STOPFILE.exists():
+            STOPFILE.unlink(missing_ok=True)
+            self.root.destroy()
+            return
+        self.look_for_items()
         latest = None
-        while not self.messages.empty():
-            latest = self.messages.get()
+        while not self.cards.empty():
+            latest = self.cards.get()
         if latest:
-            name, head, colour, detail, sticky = latest
-            self.name.config(text=name)
-            self.head.config(text=head, fg=colour)
-            self.detail.config(text=detail)
-            self.place()
-            self.root.deiconify()
-            if user32.IsIconic(self.hwnd):
-                user32.ShowWindow(self.hwnd, 4)  # restore without taking focus
+            self.card = latest
+            self.hide_at = float("inf") if latest.get("busy") else time.time() + CONFIG["show_seconds"]
+            self.paint()
+            if not self.alpha:
+                self.root.deiconify()
+                if user32.IsIconic(self.hwnd):
+                    user32.ShowWindow(self.hwnd, 4)  # restore without taking focus
             self.root.attributes("-topmost", True)
-            self.hide_at = float("inf") if sticky else time.time() + CONFIG["show_seconds"]
-        elif time.time() > self.hide_at:
-            self.root.withdraw()
-            self.hide_at = float("inf")
-        self.root.after(100, self.tick)
+        fading = False
+        if self.card:
+            target = 1.0 if time.time() < self.hide_at else 0.0
+            fading = self.alpha != target
+            if fading:
+                self.alpha = min(1.0, self.alpha + 0.25) if target else max(0.0, self.alpha - 0.15)
+            if self.card.get("busy"):
+                self.paint()
+            elif fading:
+                self.place()
+            if not target and not self.alpha:
+                self.root.withdraw()
+                self.card = None
+        self.root.after(33 if fading or self.card and self.card.get("busy") else 100, self.tick)
 
 
 def already_running():

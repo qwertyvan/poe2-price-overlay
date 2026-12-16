@@ -2,6 +2,8 @@
 
 Copy an item in Path of Exile 2 and its price shows up on top of the game. Made for playing with a controller, works with a keyboard too. Windows only.
 
+The box is drawn in the style of the game's own item boxes, with the item's picture and the price in orbs.
+
 - **Green:** worth selling (2 Chaos or more)
 - **Yellow:** maybe (1 Chaos or more)
 - **Grey:** skip it
@@ -66,5 +68,7 @@ py shop.py
 ## License
 
 [MIT](LICENSE)
+
+Item and orb pictures belong to Grinding Gear Games. They are not part of this repo: the overlay loads them from the game's own image server while it runs, and keeps them in `cache` on your PC.
 
 This is an unofficial fan project, not affiliated with or endorsed by Grinding Gear Games, poe.ninja or Anthropic.

@@ -34,14 +34,17 @@ items = patient(trade.shop, account)
 print(f"{len(items)} items in your shop")
 for text, mine in items:
     try:
-        easy = overlay.plain_answer(text)
-        data = None if easy else patient(trade.price, text, account)
-        head, _, detail, unsure = (*easy, False) if easy else overlay.verdict(data)
-        if unsure and overlay.CONFIG["ask_claude"]:
+        result, data = overlay.plain_answer(text), None
+        if not result:
+            data = patient(trade.price, text, account)
+            result = overlay.verdict(data)
+        if result.get("unsure") and overlay.CONFIG["ask_claude"]:
             try:
-                head, _, detail = overlay.ask_claude(text, f"{head}. {detail}", overlay.describe(data["levels"]))
+                result = overlay.ask_claude(text, result, data["levels"])
             except Exception:  # no Claude, or no usable answer: keep the quick price
-                detail += ", could be worth more"
+                result["note"] = "could be worth more"
     except overlay.TradeError as error:
-        head, detail = "NOT PRICED", str(error)
-    print(f"{mine['name']} | {mine['base']} | now {mine['price']} | {head} | {detail} | {'; '.join(mine['mods'])[:230]}", flush=True)
+        result = {"title": "NOT PRICED", "detail": str(error)}
+    notes = " | ".join(x for x in (result.get("detail"), result.get("note")) if x)
+    print(f"{mine['name']} | {mine['base']} | now {mine['price']} | {overlay.headline(result)} | {notes} | "
+          f"{'; '.join(mine['mods'])[:230]}", flush=True)

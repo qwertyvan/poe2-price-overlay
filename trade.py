@@ -2,6 +2,7 @@
 
 Items come from the official trade site, currency and other stackables from poe.ninja.
 """
+import hashlib
 import json
 import re
 import statistics
@@ -180,6 +181,64 @@ class Trade:
             self._league = self.chosen_league or self.data("leagues")[0]["id"]
         return self._league
 
+    # --- pictures ------------------------------------------------------------
+
+    def picture(self, link):
+        """Path of a picture from the game's image server, downloaded once. None when there is none."""
+        link = f"https://web.poecdn.com{link}" if (link or "").startswith("/") else link
+        if not link or not link.startswith("https://web.poecdn.com/"):
+            return None
+        file = CACHE / "pictures" / f"{hashlib.sha1(link.encode()).hexdigest()}.png"
+        if not file.exists():
+            try:
+                with urllib.request.urlopen(urllib.request.Request(link, headers=HEADERS), timeout=10) as reply:
+                    data = reply.read(2_000_000)
+            except OSError:
+                return None
+            if not data.startswith(b"\x89PNG"):
+                return None
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_bytes(data)
+        return file
+
+    def orbs(self):
+        """Pictures for the currencies prices are shown in."""
+        links = {e["id"]: e.get("image") for g in self.data("static") for e in g["entries"]}
+        return {name: self.picture(links.get(name)) for name in ("chaos", "exalted", "divine")}
+
+    def known_pictures(self):
+        if "pictures" not in self.memory:
+            try:
+                self.memory["pictures"] = json.loads((CACHE / "pictures.json").read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                self.memory["pictures"] = {}
+        return self.memory["pictures"]
+
+    def remember_picture(self, item):
+        """Every listing teaches us what one more item looks like."""
+        name = item.get("name") if item.get("rarity") == "Unique" else item.get("baseType")
+        known = self.known_pictures()
+        if name and item.get("icon") and known.get(name) != item["icon"]:
+            known[name] = item["icon"]
+            CACHE.mkdir(exist_ok=True)
+            (CACHE / "pictures.json").write_text(json.dumps(known), encoding="utf-8")
+
+    def item_picture(self, text, look_up=False):
+        """Picture of a copied item. look_up spends one search on a base type not seen before."""
+        item = self.parse(text)
+        if not item["names"]:
+            return None
+        full = item["names"][0].lower()
+        link = next((e.get("image") for g in self.data("static") for e in g["entries"] if e["text"].lower() == full), None)
+        name = item["names"][0] if item["rarity"] == "Unique" else item["base"]
+        link = link or self.known_pictures().get(name)
+        recent = sum(time.time() - t < 300 for t in self.sent["search"])
+        if not link and look_up and item["rarity"] != "Unique" and item["base"] in self.bases() and recent < 12:
+            for row in self.fetch(self.search({"type": item["base"], "filters": {}}), 1):
+                self.remember_picture(row["item"])
+            link = self.known_pictures().get(name)
+        return self.picture(link)
+
     # --- currency ------------------------------------------------------------
 
     def ninja(self, kind):
@@ -237,6 +296,7 @@ class Trade:
 
     def listing(self, row):
         item, price = row["item"], row["listing"].get("price") or {}
+        self.remember_picture(item)
         rate = self.rates().get(price.get("currency"))
         level = next((clean(str(r["values"][0][0])) for r in item.get("requirements") or []
                       if clean(r["name"]) == "Level"), "?")
