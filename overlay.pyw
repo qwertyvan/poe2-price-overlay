@@ -132,6 +132,10 @@ def verdict(data):
         detail = f"{data['count']} x {data['each']:.2f} chaos each" if data["count"] > 1 else "Price for one"
         return {"kind": kind_of(total), "chaos": total, "detail": detail, "unsure": False}
 
+    if "typical" in data:
+        return {"kind": kind_of(data["typical"]), "chaos": data["typical"], "unsure": False,
+                "detail": f"{data['listed']:,} listed, usual price"}
+
     levels = [level for level in data["levels"] if level["listings"]]
     if not levels:
         # Never let an AI price this: without listings it could only make a number up.
@@ -325,11 +329,36 @@ START = {"name": "Price overlay", "rarity": "Currency", "title": "Copy an item t
 
 
 class Pricer(threading.Thread):
+    REMEMBER = 2 * 3600  # seconds a price stays good
+
     def __init__(self, show):
         super().__init__(daemon=True)
-        self.jobs, self.post, self.cache, self.card = queue.Queue(), show, {}, {}
+        self.jobs, self.post, self.card = queue.Queue(), show, {}
         self.orbs, self.pictures = {}, {}
-        self.trade = Trade(CONFIG["league"], on_wait=self.waiting)
+        self.later, self.free_at = {}, 0  # items waiting for the trade site: {text: tries}
+        self.next_turn = 0
+        self.trade = Trade(CONFIG["league"], on_wait=self.waiting, worth=CONFIG["maybe_at_chaos"], patience=10)
+        self.memory_file = DATA / "cache" / "prices.json"
+        try:
+            self.cache = json.loads(self.memory_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            self.cache = {}
+
+    def remember(self, text, result):
+        self.cache[text] = (time.time(), result)
+        fresh = sorted(self.cache.items(), key=lambda item: item[1][0])[-300:]
+        self.cache = {key: value for key, value in fresh if time.time() - value[0] < self.REMEMBER}
+        try:
+            self.memory_file.parent.mkdir(exist_ok=True)
+            self.memory_file.write_text(json.dumps(self.cache), encoding="utf-8")
+        except OSError:
+            pass  # it is only a shortcut
+
+    def remembered(self, text):
+        when, result = self.cache.get(text) or (0, None)
+        if time.time() - when > self.REMEMBER:
+            return None
+        return {**result, "kind": kind_of(result["chaos"])} if result.get("chaos") is not None else result
 
     def show(self, text, result, busy=False):
         name, base, rarity = item_title(text)
@@ -349,11 +378,11 @@ class Pricer(threading.Thread):
             self.post({**self.card, "kind": "maybe", "chaos": None, "title": f"Trade site busy, {seconds}s",
                        "detail": "Tries again by itself", "note": None, "busy": True})
 
-    def find_picture(self, text, look_up=False):
+    def find_picture(self, text):
         """Pictures are a nicety: never let a missing one get in the way of a price."""
         try:
             self.orbs = self.orbs or self.trade.orbs()
-            self.pictures[text] = self.pictures.get(text) or self.trade.item_picture(text, look_up)
+            self.pictures[text] = self.pictures.get(text) or self.trade.item_picture(text)
         except Exception:
             pass
         return self.pictures.get(text)
@@ -361,24 +390,20 @@ class Pricer(threading.Thread):
     def second_opinion(self, text, result, levels):
         try:
             result = ask_ai(text, result, levels)
-            self.cache[text] = (time.time(), result)
+            self.remember(text, result)
         except AIError as error:
             result = {**result, "note": f"{error}. Quick price only"}
         except Exception:
             result = {**result, "note": "Quick price only, could be worth more"}
         save(text, result)
-        self.finish(text, result)
-        if not self.pictures.get(text) and self.find_picture(text, look_up=True):
-            self.finish(text, result)
-
-    def finish(self, text, result):
         if self.card.get("text") in (None, text) or not self.card.get("busy"):
             self.show(text, {**result, "text": text})
 
     def price(self, text):
-        self.show(text, {"kind": "info", "title": "Checking price", "text": text}, busy=True)
+        looking = {"kind": "info", "title": "Checking price", "text": text}
+        self.show(text, looking, busy=True)
         if self.find_picture(text):
-            self.show(text, {"kind": "info", "title": "Checking price", "text": text}, busy=True)
+            self.show(text, looking, busy=True)
         data = self.trade.price(text, CONFIG["my_account"])
         result = {**verdict(data), "text": text}
         self.find_picture(text)
@@ -386,33 +411,61 @@ class Pricer(threading.Thread):
             self.show(text, {**result, "note": f"Asking {which_ai()} for a second opinion"}, busy=True)
             threading.Thread(target=self.second_opinion, args=(text, result, data["levels"]), daemon=True).start()
             return
-        self.cache[text] = (time.time(), result)
+        self.remember(text, result)
         save(text, result)
         self.show(text, result)
-        if not self.pictures.get(text) and self.find_picture(text, look_up=True):
-            self.show(text, result)
+
+    def wait_in_line(self, text, pause):
+        """The trade site wants a break: keep the item and price it as soon as that is over."""
+        self.later[text] = self.later.get(text, 0) + 1
+        self.free_at = time.time() + pause + 1
+        self.show_line(text)
+
+    def show_line(self, text):
+        pause = max(self.free_at - time.time(), 1)
+        when = f"{pause / 60:.0f} min" if pause > 90 else f"{pause:.0f} seconds"
+        line = f"{len(self.later)} items in line. " if len(self.later) > 1 else ""
+        self.show(text, {"kind": "maybe", "title": "Waiting for the trade site",
+                         "detail": f"{line}Prices it by itself in {when}"})
+
+    def handle(self, text):
+        easy, known = plain_answer(text), self.remembered(text)
+        try:
+            if easy:
+                self.find_picture(text)
+                self.show(text, easy)
+                save(text, easy)
+            elif text in self.later and time.time() < self.free_at and not known:
+                self.show_line(text)  # copied again while it is already in line
+                return
+            elif known:
+                self.find_picture(text)
+                self.show(text, known)
+            else:
+                self.price(text)
+            self.later.pop(text, None)
+        except Exception as exc:  # shown to the player, then the next item is tried
+            pause = getattr(exc, "retry_after", None)
+            if pause and self.later.get(text, 0) < 5:
+                self.wait_in_line(text, pause)
+                return
+            self.later.pop(text, None)
+            reason = str(exc) if isinstance(exc, TradeError) else "Something went wrong with this item"
+            failed = {"kind": "error", "title": "Couldn't price this", "detail": reason[:90]}
+            save(text, {**failed, "detail": f"{type(exc).__name__}: {exc}"[:160]})
+            self.show(text, failed)
 
     def run(self):
         self.find_picture("")  # the orb pictures, so they are ready for the first item
         if self.orbs.get("chaos") and self.jobs.empty():
             self.post({**START, "picture": self.orbs["chaos"]})
         while True:
-            text = self.jobs.get()
-            easy, hit = plain_answer(text), self.cache.get(text)
             try:
-                if easy:
-                    self.find_picture(text)
-                    self.show(text, easy)
-                    save(text, easy)
-                elif hit and time.time() - hit[0] < 900:
-                    self.show(text, hit[1])
-                else:
-                    self.price(text)
-            except Exception as exc:  # shown to the player, then the next item is tried
-                reason = str(exc) if isinstance(exc, TradeError) else "Something went wrong with this item"
-                failed = {"kind": "error", "title": "Couldn't price this", "detail": reason[:90]}
-                save(text, {**failed, "detail": f"{type(exc).__name__}: {exc}"[:160]})
-                self.show(text, failed)
+                self.handle(self.jobs.get(timeout=1))
+            except queue.Empty:
+                if self.later and time.time() > max(self.free_at, self.next_turn) and not self.card.get("busy"):
+                    self.handle(next(iter(self.later)))
+                    self.next_turn = time.time() + 5  # time to read each price
 
 
 class Overlay:

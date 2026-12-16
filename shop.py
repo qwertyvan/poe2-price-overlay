@@ -14,7 +14,7 @@ account = overlay.CONFIG["my_account"]
 if not account:
     sys.exit('Put your account name in settings.json first, like {"my_account": "Name#1234"}')
 
-trade = overlay.Trade(overlay.CONFIG["league"])
+trade = overlay.Trade(overlay.CONFIG["league"], worth=overlay.CONFIG["maybe_at_chaos"])
 
 
 def patient(call, *args):

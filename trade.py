@@ -16,6 +16,9 @@ from pathlib import Path
 
 TRADE = "https://www.pathofexile.com/api/trade2/"
 NINJA = "https://poe.ninja/poe2/api/economy/exchange/current/overview"
+NINJA_ITEMS = "https://poe.ninja/poe2/api/economy/stash/current/item/overview"
+NINJA_UNIQUES = {"weapon": "UniqueWeapons", "armour": "UniqueArmours", "accessory": "UniqueAccessories", "jewel": "UniqueJewels"}
+NINJA_OTHER_UNIQUES = ("UniqueCharms", "UniqueFlasks", "UniqueTablets", "UniqueSanctumRelics")
 NINJA_TYPES = (
     "Currency", "Fragments", "Runes", "Essences", "UncutGems", "Abyss", "Ritual", "Breach", "Delirium",
     "Expedition", "SoulCores", "Idols", "Verisium", "LineageSupportGems",
@@ -79,7 +82,9 @@ def singular(key):
 
 
 class Trade:
-    def __init__(self, league="", on_wait=None):
+    def __init__(self, league="", on_wait=None, worth=1, patience=120):
+        """worth: chaos from which an item deserves a closer look. patience: longest pause before giving up."""
+        self.worth, self.patience = worth, patience
         self.chosen_league, self._league = league, None
         self.on_wait = on_wait or (lambda seconds: None)
         self.lock = threading.RLock()
@@ -109,8 +114,9 @@ class Trade:
                     pause = max(pause, min(free, seen + period / 2) - now if others else free - now)
             if pause <= 0:
                 return
-            if pause > 120:
-                raise TradeError(f"Trade site limit, free again in {pause / 60:.0f} min", pause)
+            if pause > self.patience:
+                when = f"{pause / 60:.0f} min" if pause > 90 else f"{pause:.0f} seconds"
+                raise TradeError(f"Trade site limit, free again in {when}", pause)
             self.wait(pause) if pause > 2 else time.sleep(pause + 0.05)
 
     def learn(self, kind, headers):
@@ -229,21 +235,15 @@ class Trade:
             CACHE.mkdir(exist_ok=True)
             (CACHE / "pictures.json").write_text(json.dumps(known), encoding="utf-8")
 
-    def item_picture(self, text, look_up=False):
-        """Picture of a copied item. look_up spends one search on a base type not seen before."""
+    def item_picture(self, text):
+        """Picture of a copied item, when its type has been seen before. Never costs a search."""
         item = self.parse(text)
         if not item["names"]:
             return None
         full = item["names"][0].lower()
         link = next((e.get("image") for g in self.data("static") for e in g["entries"] if e["text"].lower() == full), None)
         name = item["names"][0] if item["rarity"] == "Unique" else item["base"]
-        link = link or self.known_pictures().get(name)
-        recent = sum(time.time() - t < 300 for t in self.sent["search"])
-        if not link and look_up and item["rarity"] != "Unique" and item["base"] in self.bases() and recent < 12:
-            for row in self.fetch(self.search({"type": item["base"], "filters": {}}), 1):
-                self.remember_picture(row["item"])
-            link = self.known_pictures().get(name)
-        return self.picture(link)
+        return self.picture(link or self.known_pictures().get(name))
 
     # --- currency ------------------------------------------------------------
 
@@ -279,6 +279,27 @@ class Trade:
             if price:
                 return price
         return None
+
+    def typical_unique(self, item):
+        """{"typical": chaos, "listed": count} from poe.ninja for a unique, or None. Costs no trade search."""
+        kinds = [NINJA_UNIQUES.get(item["category"].split(".")[0])]
+        for kind in kinds if kinds[0] else NINJA_OTHER_UNIQUES:
+            for row in self.ninja_uniques(kind):
+                if (row["name"], row["baseType"]) == (item["names"][0], item["base"]) and not row.get("corrupted"):
+                    self.remember_picture({"rarity": "Unique", "name": row["name"], "icon": row.get("icon")})
+                    chaos = row["primaryValue"] * self.rates()["divine"]
+                    return {"typical": chaos, "listed": row.get("listingCount") or 0}
+        return None
+
+    def ninja_uniques(self, kind):
+        saved = self.memory.get(("uniques", kind))
+        if saved and time.time() - saved[0] < 1800:
+            return saved[1]
+        query = urllib.parse.urlencode({"league": self.league, "type": kind})
+        rows = [r for r in self.call("ninja", f"{NINJA_ITEMS}?{query}").get("lines") or []
+                if r.get("name") and r.get("baseType") and r.get("primaryValue")]
+        self.memory["uniques", kind] = (time.time(), rows)
+        return rows
 
     # --- searching -----------------------------------------------------------
 
@@ -507,6 +528,14 @@ class Trade:
                     "type_filters": {"filters": {"rarity": {"option": item["rarity"].lower()}}},
                     "misc_filters": {"filters": {"corrupted": {"option": str(item["corrupted"]).lower()}}},
                 }
+            typical = None
+            if item["rarity"] == "Unique" and not item["corrupted"]:
+                try:
+                    typical = self.typical_unique(item)
+                except TradeError:
+                    pass  # poe.ninja is only a shortcut
+            if typical and typical["listed"] >= 20 and typical["typical"] < 0.7 * self.worth:
+                return typical
             return {"levels": [self.level(query, "Same item", skip_account)], "exact": True}
         if item["class"] == "Waystones":
             query = {"type": item["base"], "filters": {"type_filters": {"filters": {
@@ -528,11 +557,15 @@ class Trade:
             if len(levels[0]["listings"]) >= 5:
                 return {"levels": levels, "exact": False}
         floor = max(total - 2, 1 if must or total < 3 else 2)
-        for need in range(total, floor - 1, -1) if total else [0]:
+        # Hardly anything matches five or more stats at once, so don't spend a search on that.
+        start = total - 1 if total > 4 else total
+        for need in range(start, floor - 1, -1) if total else [0]:
             stats = groups + ([self.group([f for alt in compared for f in alt], need)] if need else [])
             label = f"{need + len(must)} of {total + len(must)} stats match"
             levels.append(self.level({**base, "stats": stats}, label, skip_account))
-            if len(levels[-1]["listings"]) >= 5 and levels[-1]["total"] >= 12:
+            prices = sorted(x["chaos"] for x in levels[-1]["listings"])
+            junk = len(prices) >= 3 and statistics.median(prices[:5]) < 0.5 * self.worth
+            if junk or len(prices) >= 5 and levels[-1]["total"] >= 12:
                 break
         return {"levels": levels, "exact": False}
 

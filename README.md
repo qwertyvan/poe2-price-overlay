@@ -8,7 +8,7 @@ The box is drawn in the style of the game's own item boxes, with the item's pict
 - **Yellow:** maybe (1 Chaos or more)
 - **Grey:** skip it
 
-Item prices come from live listings on the official trade site, currency prices from [poe.ninja](https://poe.ninja/poe2). Orbs and runes show the price each and for the whole stack. For magic and rare items that could be worth something, the overlay can ask Claude or Gemini for a second opinion.
+Item prices come from live listings on the official trade site, currency prices from [poe.ninja](https://poe.ninja/poe2). Common cheap uniques also use poe.ninja's usual price, which ignores rolls; anything worth more is checked on the trade site. Orbs and runes show the price each and for the whole stack. For magic and rare items that could be worth something, the overlay can ask Claude or Gemini for a second opinion.
 
 ## Set up
 
@@ -82,7 +82,8 @@ py shop.py
 
 - Prices are estimates based on what people are asking, not on what items sold for.
 - It only reads the clipboard. It doesn't read the game's memory, press keys or trade for you.
-- The trade site limits how often you can search. It allows about 30 searches in 5 minutes, shared with your browser. The overlay slows down to stay under that, and tells you when you have to wait.
+- The trade site allows about 30 searches in 5 minutes, shared with your browser. A rare item takes one to three. When the limit hits, the overlay keeps your items in line and prices them by itself once it's over.
+- Prices are remembered for two hours.
 - Only works with the game in English.
 
 ## License
