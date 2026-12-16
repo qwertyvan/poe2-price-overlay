@@ -8,7 +8,7 @@ The box is drawn in the style of the game's own item boxes, with the item's pict
 - **Yellow:** maybe (1 Chaos or more)
 - **Grey:** skip it
 
-Item prices come from live listings on the official trade site, currency prices from [poe.ninja](https://poe.ninja/poe2). Orbs and runes show the price each and for the whole stack. When a price is unclear, the overlay can ask Claude for a second opinion.
+Item prices come from live listings on the official trade site, currency prices from [poe.ninja](https://poe.ninja/poe2). Orbs and runes show the price each and for the whole stack. For magic and rare items that could be worth something, the overlay can ask Claude for a second opinion.
 
 ## Set up
 
@@ -43,7 +43,7 @@ Copy `settings.example.json` to `settings.json`, change what you want and restar
 | `show_seconds` | How long a price stays on screen | `12` |
 | `position` | `top`, `top-left`, `top-right` or `bottom` | `top` |
 | `text_size` | Text size | `15` |
-| `ask_claude` | Ask Claude when the price is unclear | `true` |
+| `ask_claude` | Ask Claude about magic and rare items that could be worth something | `true` |
 | `read_screenshots` | Read items from new Steam screenshots of the game. Can misread numbers | `false` |
 
 ## Claude

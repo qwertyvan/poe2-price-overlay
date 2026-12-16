@@ -122,17 +122,14 @@ def verdict(data):
     used = next((level for level in levels if len(level["listings"]) >= 3), levels[-1])
     prices = sorted(x["chaos"] for x in used["listings"])
     value = statistics.median(prices[:5])  # the cheapest few are what a buyer would actually pay
-    sell, maybe = CONFIG["list_at_chaos"], CONFIG["maybe_at_chaos"] * 0.95
+    maybe = CONFIG["maybe_at_chaos"] * 0.95
     result = {"kind": kind_of(value), "chaos": value,
               "detail": f"{used['total']:,} similar, cheapest {hud.number(prices[0])}"}
     if data["exact"]:
         return {**result, "unsure": len(prices) < 3 and value >= maybe}
     closer = [x["chaos"] for level in levels[: levels.index(used)] for x in level["listings"]]
-    unsure = max([value, *closer]) >= maybe and (
-        used is not data["levels"][0] or used["total"] < 8 or statistics.median(prices) >= max(sell, 2 * value)
-        or prices[min(4, len(prices) - 1)] >= max(sell, 4 * prices[0])
-    )
-    return {**result, "unsure": bool(unsure)}
+    # Claude looks at everything that could be worth something. Plain junk is left alone.
+    return {**result, "unsure": max([value, statistics.median(prices), *closer]) >= maybe}
 
 
 def plain_answer(text):
