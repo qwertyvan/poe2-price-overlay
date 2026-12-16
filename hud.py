@@ -269,7 +269,8 @@ def number(value):
 
 
 def draw(card, pen, pulse=0.0):
-    """Paint one card. Keys: name, base, rarity, kind, chaos, also, detail, note, picture, orbs, busy, title."""
+    """Paint one card. Keys: name, base, rarity, kind, chaos, also, detail, model, note,
+    picture, orbs, busy, title."""
     k, kind, rarity = pen.scale, card.get("kind", "info"), card.get("rarity") or "Normal"
     name, base = card.get("name") or "", card.get("base") or ""
     ink = NAME.get(rarity, NAME["Normal"])
@@ -281,7 +282,8 @@ def draw(card, pen, pulse=0.0):
     note = pen.wrap(card["note"], 16, 2, inner) if card.get("note") else []
     head = round((70 if base else 48) * k)
     slot_w, slot_h = 84 * k, 98 * k
-    body = round(slot_h + 30 * k)
+    extra = 20 * k if card.get("model") else 0  # one more line of text
+    body = round(slot_h + 30 * k + extra)
     height = round(head + body + (len(note) * 21 + 17 if note else 0) * k)
     c = Canvas(width, height)
 
@@ -362,6 +364,9 @@ def draw(card, pen, pulse=0.0):
         low = 93 if card.get("chaos") is not None or card.get("busy") else 62
         for i, text in enumerate(pen.wrap(card["detail"], 16, 0, room, 1 if low == 93 else 2)):
             pen.write(c, text, left, top + (low + i * 21) * k, 16, DIM)
+
+    if card.get("model"):
+        pen.write(c, card["model"], left, top + 114 * k, 16, GOLD)
 
     if note:
         y = head + body

@@ -54,6 +54,8 @@ CONFIG = {
     "ai": "auto",            # second opinions: auto, claude, gemini or none
     "gemini_key": "",        # from aistudio.google.com/apikey (or the GEMINI_API_KEY variable)
     "gemini_model": "gemini-4-hydrogen",
+    "model_command": [],     # starts your own price model, which answers at model_url. Shown as a second line
+    "model_url": "http://127.0.0.1:8766/price",
     "stashsage_key": "",     # price models trained on hundreds of thousands of listings
 }
 
@@ -175,6 +177,23 @@ def plain_answer(text):
     if "Rarity: Normal" in text and not re.search(r"Waystone|Tablet", text):
         return {"kind": "skip", "title": "Skip", "detail": "Plain white item"}
     return None
+
+
+def own_model(text):
+    """What a price model on this PC says, as a line to show, or None."""
+    if not CONFIG["model_command"]:
+        return None
+    request = urllib.request.Request(CONFIG["model_url"], data=json.dumps({"item_text": text}).encode(),
+                                     headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(request, timeout=3) as reply:
+            answer = json.load(reply)
+        low, high = float(answer["low"]), float(answer["high"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    if high < 0.5:
+        return "Model: under 0.5 chaos"
+    return f"Model: {hud.number(low) if low >= 0.1 else '0.1'} to {hud.number(high)} chaos"
 
 
 def describe(levels, model=None):
@@ -339,7 +358,7 @@ def ask_ai(text, result, levels, model=None):
 def save(text, result):
     stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
     name = ", ".join(n for n in item_title(text)[:2] if n)
-    notes = " | ".join(x for x in (result.get("detail"), result.get("note")) if x)
+    notes = " | ".join(x for x in (result.get("detail"), own_model(text), result.get("note")) if x)
     with (DATA / "scanned-items.txt").open("a", encoding="utf-8") as f:
         f.write(f"##### {stamp} | {name} | {headline(result)} | {notes}\n{text.strip()}\n\n")
 
@@ -354,7 +373,7 @@ class Pricer(threading.Thread):
     def __init__(self, show):
         super().__init__(daemon=True)
         self.jobs, self.post, self.card = queue.Queue(), show, {}
-        self.orbs, self.pictures = {}, {}
+        self.orbs, self.pictures, self.models = {}, {}, {}
         self.later, self.free_at = {}, 0  # items waiting for the trade site: {text: tries}
         self.next_turn = 0
         self.trade = Trade(CONFIG["league"], on_wait=self.waiting, worth=CONFIG["maybe_at_chaos"], patience=10,
@@ -383,8 +402,10 @@ class Pricer(threading.Thread):
 
     def show(self, text, result, busy=False):
         name, base, rarity = item_title(text)
+        if text not in self.models:
+            self.models[text] = own_model(text) if rarity in ("Rare", "Magic") else None
         card = {"name": name, "base": base, "rarity": rarity, "picture": self.pictures.get(text), "orbs": self.orbs,
-                **result, "busy": busy}
+                "model": self.models[text], **result, "busy": busy}
         chaos, rates = result.get("chaos"), self.trade.memory.get("ids")
         if chaos and rates:
             if chaos >= rates["divine"]:
@@ -448,8 +469,8 @@ class Pricer(threading.Thread):
         pause = max(self.free_at - time.time(), 1)
         when = f"{pause / 60:.0f} min" if pause > 90 else f"{pause:.0f} seconds"
         line = f"{len(self.later)} items in line. " if len(self.later) > 1 else ""
-        self.show(text, {"kind": "maybe", "title": "Waiting for the trade site",
-                         "detail": f"{line}Prices it by itself in {when}"})
+        self.show(text, {"kind": "maybe", "title": "Waiting in line",
+                         "detail": f"{line}Trade site is free in {when}"})
 
     def handle(self, text):
         easy, known = plain_answer(text), self.remembered(text)
@@ -659,4 +680,9 @@ if __name__ == "__main__":
         STOPFILE.touch()  # second start turns it off
         sys.exit()
     STOPFILE.unlink(missing_ok=True)
+    if CONFIG["model_command"]:
+        try:
+            subprocess.Popen([*CONFIG["model_command"], "--parent", str(os.getpid())], creationflags=subprocess.CREATE_NO_WINDOW)
+        except OSError:
+            CONFIG["model_command"] = []
     Overlay().root.mainloop()

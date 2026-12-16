@@ -60,6 +60,7 @@ The start window covers the basics. For the rest, edit `settings.json` in the ov
 | `my_account` | Your account name (`Name#1234`), so your own listings are ignored | empty |
 | `list_at_chaos` | Green from this price | `2` |
 | `maybe_at_chaos` | Yellow from this price | `1` |
+| `model_command` | For tinkerers: command that starts your own price model. It should answer `POST {"item_text": ...}` at `model_url` with `{"low": ..., "high": ...}` in Chaos | empty |
 | `show_seconds` | How long a price stays on screen | `12` |
 | `position` | `top`, `top-left`, `top-right` or `bottom` | `top` |
 | `text_size` | Text size | `15` |
