@@ -5,6 +5,7 @@ import webbrowser
 BACK, FIELD, EDGE, GOLD, TEXT, DIM = "#12100c", "#1d1913", "#5f4a2c", "#d3b274", "#eee5d2", "#a99f8c"
 SERIF, PLAIN = "Palatino Linotype", "Segoe UI"
 KEY_PAGE = "https://aistudio.google.com/apikey"
+SAGE_PAGE = "https://rheinze08.github.io/StashSage/#api-docs"
 CHOICES = (("auto", "Automatic"), ("claude", "Claude"), ("gemini", "Gemini"), ("none", "Off"))
 
 
@@ -65,9 +66,15 @@ def ask(settings, running, folder):
     key = entry(settings.get("gemini_key", ""), hidden=True)
     link("Get a free key from Google", lambda: webbrowser.open(KEY_PAGE))
 
+    label("StashSage key", top=16)
+    sage = entry(settings.get("stashsage_key", ""), hidden=True)
+    label("Better prices for rare items, from models trained on hundreds of thousands of listings.", 9, DIM, top=3)
+    link("How to ask for a free key", lambda: webbrowser.open(SAGE_PAGE))
+
     def close(action):
         result[0] = action
-        result[1] = {"my_account": account.get().strip(), "ai": chosen.get(), "gemini_key": key.get().strip()}
+        result[1] = {"my_account": account.get().strip(), "ai": chosen.get(), "gemini_key": key.get().strip(),
+                     "stashsage_key": sage.get().strip()}
         root.destroy()
 
     buttons = tk.Frame(root, bg=BACK)

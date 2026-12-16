@@ -24,6 +24,7 @@ NINJA_TYPES = (
     "Currency", "Fragments", "Runes", "Essences", "UncutGems", "Abyss", "Ritual", "Breach", "Delirium",
     "Expedition", "SoulCores", "Idols", "Verisium", "LineageSupportGems",
 )
+STASHSAGE = "https://stashsage-serve.fly.dev/predict"  # price models trained on public listings, needs a key
 CACHE = Path(__file__).resolve().parent / "cache"
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (compatible; price-overlay)",
@@ -96,9 +97,10 @@ def singular(key):
 
 
 class Trade:
-    def __init__(self, league="", on_wait=None, worth=1, patience=120):
+    def __init__(self, league="", on_wait=None, worth=1, patience=120, sage_key=""):
         """worth: chaos from which an item deserves a closer look. patience: longest pause before giving up."""
         self.worth, self.patience = worth, patience
+        self.sage_key, self.sage_problem, self.sage_rest = sage_key.strip(), "", 0
         self.chosen_league, self._league = league, None
         self.on_wait = on_wait or (lambda seconds: None)
         self.lock = threading.RLock()
@@ -314,6 +316,39 @@ class Trade:
                 if r.get("name") and r.get("baseType") and r.get("primaryValue")]
         self.memory["uniques", kind] = (time.time(), rows)
         return rows
+
+    # --- StashSage -----------------------------------------------------------
+
+    def model_price(self, text):
+        """{"chaos", "low", "high", "similar": [...], "date"} from StashSage's models, or None. Costs no trade search."""
+        if not self.sage_key or time.time() < self.sage_rest:
+            return None
+        league = re.sub(r"[^a-z0-9]+", "-", self.league.lower()).strip("-")
+        body = json.dumps({"item_text": text, "league": league}).encode()
+        request = urllib.request.Request(STASHSAGE, data=body, headers={**HEADERS, "X-API-Key": self.sage_key})
+        try:
+            with urllib.request.urlopen(request, timeout=20) as reply:
+                answer = json.load(reply)
+            rate = float(answer["currency_conversions"]["chaos_to_exalt"])
+            chaos = float(answer["xgb"]["predictions"]["xgb"]) / rate
+        except urllib.error.HTTPError as error:
+            if error.code in (401, 403):
+                self.sage_problem, self.sage_rest = "StashSage didn't accept your key", time.time() + 600
+            elif error.code == 429:
+                self.sage_rest = time.time() + int(error.headers.get("Retry-After") or 30)
+            elif error.code >= 500:
+                self.sage_rest = time.time() + 120
+            return None  # other codes: it doesn't know this kind of item
+        except (OSError, ValueError, KeyError, TypeError):
+            self.sage_rest = time.time() + 120
+            return None
+        self.sage_problem = ""
+        knn = answer.get("knn") or {}
+        return {
+            "chaos": chaos, "date": str((answer.get("release") or {}).get("training_data_as_of") or "")[:10],
+            "similar": [(n["price_exalts"] / rate, [m.get("display") or "" for m in n.get("mods") or []])
+                        for n in (knn.get("neighbors") or [])[:8] if n.get("price_exalts")],
+        }
 
     # --- searching -----------------------------------------------------------
 
@@ -566,6 +601,10 @@ class Trade:
                 "rarity": {"option": item["rarity"].lower()}}}}}
             return {"levels": [self.level(query, "Same tier", skip_account)], "exact": True}
 
+        model = self.model_price(text)
+        if model and max([model["chaos"], *sorted(p for p, _ in model["similar"])[:3][-1:]]) < 0.35 * self.worth:
+            return {"model": model, "levels": [], "exact": False}  # junk by a wide margin, keep the trade search
+
         must, compared = self.wanted(item)
         base = {"filters": self.filters(item)}
         if not item["category"] or item["category"] == "jewel":
@@ -580,12 +619,12 @@ class Trade:
             levels.append(self.level({**base, "type": item["base"], "stats": stats}, label, skip_account))
             found = levels[0]["listings"]
             if len(found) >= 3 and (settled(levels[0], self.worth) or need < 2):
-                return {"levels": levels, "exact": False}
+                return {"levels": levels, "exact": False, "model": model}
             if len(found) >= 3:
                 stats = groups + [self.group([f for alt in compared for f in alt], need - 1)]
                 label = f"Same type, {need - 1 + len(must)} of {total + len(must)} stats match"
                 levels.append(self.level({**base, "type": item["base"], "stats": stats}, label, skip_account))
-                return {"levels": levels, "exact": False}
+                return {"levels": levels, "exact": False, "model": model}
         floor = max(total - 2, 1 if must or total < 3 else 2)
         start = total
         for need in range(start, floor - 1, -1) if total else [0]:
@@ -598,7 +637,7 @@ class Trade:
             # Few exact matches mean picky sellers, so a price that matters gets checked one step wider.
             if settled(levels[-1], self.worth) or len(levels) > 1:
                 break
-        return {"levels": levels, "exact": False}
+        return {"levels": levels, "exact": False, "model": model}
 
     @staticmethod
     def group(filters, need):

@@ -44,6 +44,12 @@ irm https://claude.ai/install.ps1 | iex
 
 The AI gets the item's text, the quick price and the similar listings. It is only asked about magic and rare items that could be worth something, and never when nothing similar is listed. Keep your Gemini key private: it's stored as plain text in `settings.json` on your PC.
 
+## Better prices for rare items with StashSage
+
+Optional, and the biggest help for accuracy. [StashSage](https://rheinze08.github.io/StashSage/) is a free PoE2 project with price models trained on hundreds of thousands of public listings. With a key, the overlay asks it about magic and rare items, combines its price with what is for sale right now, and skips the trade search for clear junk.
+
+Keys are free but approved by hand: [see how to ask for one](https://rheinze08.github.io/StashSage/#api-docs), then paste it into the start window. The item's text is sent to their server. StashSage is a separate project by Data WiseGuys, LLC and isn't connected to this one.
+
 ## Settings
 
 The start window covers the basics. For the rest, edit `settings.json` in the overlay's folder (create it if it isn't there) and restart the overlay. `settings.example.json` shows the format. Every setting is optional.
@@ -59,6 +65,7 @@ The start window covers the basics. For the rest, edit `settings.json` in the ov
 | `text_size` | Text size | `15` |
 | `ai` | Who gives second opinions: `auto`, `claude`, `gemini` or `none` | `auto` |
 | `gemini_key` | Your Gemini key | empty |
+| `stashsage_key` | Your StashSage key | empty |
 | `gemini_model` | Which Gemini model to ask | `gemini-4-hydrogen` |
 | `read_screenshots` | Read items from new Steam screenshots of the game. Needs Claude or Gemini, sends them the whole screenshot (chat included), and can misread numbers | `false` |
 
@@ -92,4 +99,4 @@ py shop.py
 
 Item and orb pictures belong to Grinding Gear Games. They are not part of this repo: the overlay loads them from the game's own image server while it runs, and keeps them in `cache` on your PC.
 
-This is an unofficial fan project, not affiliated with or endorsed by Grinding Gear Games, poe.ninja, Anthropic or Google.
+This is an unofficial fan project, not affiliated with or endorsed by Grinding Gear Games, poe.ninja, StashSage, Anthropic or Google.

@@ -14,7 +14,8 @@ account = overlay.CONFIG["my_account"]
 if not account:
     sys.exit('Put your account name in settings.json first, like {"my_account": "Name#1234"}')
 
-trade = overlay.Trade(overlay.CONFIG["league"], worth=overlay.CONFIG["maybe_at_chaos"])
+trade = overlay.Trade(overlay.CONFIG["league"], worth=overlay.CONFIG["maybe_at_chaos"],
+                      sage_key=overlay.CONFIG["stashsage_key"])
 
 
 def patient(call, *args):
@@ -40,7 +41,7 @@ for text, mine in items:
             result = overlay.verdict(data)
         if result.get("unsure") and overlay.which_ai():
             try:
-                result = overlay.ask_ai(text, result, data["levels"])
+                result = overlay.ask_ai(text, result, data["levels"], data.get("model"))
             except Exception:  # no AI, or no usable answer: keep the quick price
                 result["note"] = "could be worth more"
     except overlay.TradeError as error:

@@ -8,5 +8,6 @@
   "text_size": 15,
   "ai": "auto",
   "gemini_key": "",
+  "stashsage_key": "",
   "read_screenshots": false
 }

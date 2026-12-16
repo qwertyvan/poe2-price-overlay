@@ -54,6 +54,7 @@ CONFIG = {
     "ai": "auto",            # second opinions: auto, claude, gemini or none
     "gemini_key": "",        # from aistudio.google.com/apikey (or the GEMINI_API_KEY variable)
     "gemini_model": "gemini-4-hydrogen",
+    "stashsage_key": "",     # price models trained on hundreds of thousands of listings
 }
 
 
@@ -137,6 +138,10 @@ def verdict(data):
                 "detail": f"{data['listed']:,} listed, usual price"}
 
     levels = [level for level in data["levels"] if level["listings"]]
+    model = data.get("model")
+    if model and not levels:
+        return {"kind": kind_of(model["chaos"]), "chaos": model["chaos"], "detail": "StashSage model price",
+                "most": 2 * model["chaos"], "unsure": model["chaos"] >= CONFIG["maybe_at_chaos"] * 0.95}
     if not levels:
         # Never let an AI price this: without listings it could only make a number up.
         return {"kind": "info", "title": "No price found", "detail": "Nothing like it is listed. Check the trade site",
@@ -150,14 +155,17 @@ def verdict(data):
         wider = [level for level in levels[levels.index(used) + 1:] if len(level["listings"]) >= 3]
         if wider:  # in between what the few exact matches ask and what nearly the same item costs
             value = math.sqrt(most * min(most, ceiling(wider[0]["listings"])))
-    result = {"kind": kind_of(value), "chaos": value, "most": most,
-              "detail": f"{used['total']:,} similar, cheapest {hud.number(low)}"}
+    detail = f"{used['total']:,} similar, cheapest {hud.number(low)}"
+    if model:  # two independent estimates: meet in the middle, but never above what is already for sale
+        value = min(most, math.sqrt(value * model["chaos"]))
+        detail += f", model {hud.number(model['chaos'])}"
+    result = {"kind": kind_of(value), "chaos": value, "most": most, "detail": detail}
     if data["exact"]:
         return {**result, "unsure": len(used["listings"]) < 3 and value >= maybe}
     # The AI looks at everything that could be worth something. Plain junk is left alone.
     # When only one or two are cheap, the AI may still go a bit higher.
     result["most"] = max(most, sorted(x["chaos"] for x in used["listings"])[:3][-1] / 2)
-    return {**result, "unsure": result["most"] >= maybe}
+    return {**result, "unsure": max(result["most"], model["chaos"] if model else 0) >= maybe}
 
 
 def plain_answer(text):
@@ -169,9 +177,14 @@ def plain_answer(text):
     return None
 
 
-def describe(levels):
+def describe(levels, model=None):
     """The listings behind a price, as text for the AI."""
-    return [
+    learned = [
+        f"MODEL trained on hundreds of thousands of asking prices up to {model['date']}: {model['chaos']:.1f} chaos. "
+        "It is often off by two times. Listings it found most similar back then:\n"
+        + "\n".join(f"{price:.1f} chaos | " + "; ".join(mods) for price, mods in model["similar"])
+    ] if model else []
+    return learned + [
         f"{level['label']}: {level['total']} listed. Cheapest:\n"
         + "\n".join(f"{x['chaos']:.1f} chaos, up for {x['hours']:.0f}h{'' if x['instant'] else ', by message only'} | "
                     f"{x['base']} lvl {x['level']} | " + "; ".join(x["mods"]) for x in level["listings"])
@@ -313,9 +326,9 @@ def screenshots():
     )
 
 
-def ask_ai(text, result, levels):
+def ask_ai(text, result, levels, model=None):
     """The same result with the AI's price and reason."""
-    matches = "\n\n".join(describe(levels))
+    matches = "\n\n".join(describe(levels, model))
     question = f"ITEM\n{text}\n\nQUICK CHECK\n{headline(result)}. {result['detail']}\n\nCLOSER MATCHES\n{matches}"
     reply = run_ai(PRICE_PROMPT, question)
     answer = json.loads(re.search(r"\{.*\}", reply, re.S).group(0))
@@ -344,8 +357,9 @@ class Pricer(threading.Thread):
         self.orbs, self.pictures = {}, {}
         self.later, self.free_at = {}, 0  # items waiting for the trade site: {text: tries}
         self.next_turn = 0
-        self.trade = Trade(CONFIG["league"], on_wait=self.waiting, worth=CONFIG["maybe_at_chaos"], patience=10)
-        self.memory_file = DATA / "cache" / "prices-3.json"  # a new name whenever the method changes
+        self.trade = Trade(CONFIG["league"], on_wait=self.waiting, worth=CONFIG["maybe_at_chaos"], patience=10,
+                           sage_key=CONFIG["stashsage_key"])
+        self.memory_file = DATA / "cache" / "prices-4.json"  # a new name whenever the method changes
         try:
             self.cache = json.loads(self.memory_file.read_text(encoding="utf-8"))
         except (OSError, ValueError):
@@ -394,9 +408,9 @@ class Pricer(threading.Thread):
             pass
         return self.pictures.get(text)
 
-    def second_opinion(self, text, result, levels):
+    def second_opinion(self, text, result, levels, model=None):
         try:
-            result = ask_ai(text, result, levels)
+            result = ask_ai(text, result, levels, model)
             self.remember(text, result)
         except AIError as error:
             result = {**result, "note": f"{error}. Quick price only"}
@@ -413,10 +427,12 @@ class Pricer(threading.Thread):
             self.show(text, looking, busy=True)
         data = self.trade.price(text, CONFIG["my_account"])
         result = {**verdict(data), "text": text}
+        if self.trade.sage_problem:
+            result["note"] = self.trade.sage_problem
         self.find_picture(text)
         if result["unsure"] and which_ai():
             self.show(text, {**result, "note": f"Asking {which_ai()} for a second opinion"}, busy=True)
-            threading.Thread(target=self.second_opinion, args=(text, result, data["levels"]), daemon=True).start()
+            threading.Thread(target=self.second_opinion, args=(text, result, data["levels"], data.get("model")), daemon=True).start()
             return
         self.remember(text, result)
         save(text, result)
