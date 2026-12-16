@@ -345,7 +345,7 @@ class Pricer(threading.Thread):
         self.later, self.free_at = {}, 0  # items waiting for the trade site: {text: tries}
         self.next_turn = 0
         self.trade = Trade(CONFIG["league"], on_wait=self.waiting, worth=CONFIG["maybe_at_chaos"], patience=10)
-        self.memory_file = DATA / "cache" / "prices-2.json"  # a new name whenever the method changes
+        self.memory_file = DATA / "cache" / "prices-3.json"  # a new name whenever the method changes
         try:
             self.cache = json.loads(self.memory_file.read_text(encoding="utf-8"))
         except (OSError, ValueError):

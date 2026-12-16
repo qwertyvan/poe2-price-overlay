@@ -66,6 +66,10 @@ WEAK_BELOW = {
     "gain # life per enemy killed": 40, "#% increased maximum energy shield": 20, "#% increased armour": 20,
     "#% increased evasion rating": 20, "#% increased rarity of items found": 10,
 }
+# Nice to have, but people don't search for them: only used when an item has little else.
+FILLER = re.compile(
+    r"^# to (strength|dexterity|intelligence|accuracy rating|maximum mana)$|to pierce|per enemy killed|per enemy hit"
+    r"|regeneration|projectile speed|rarity of items|recouped|while your companion|companions have|duration")
 WEAK_TIER = 6  # tier 1 is the best
 NUMBER = r"[+-]?\d+(?:\.\d+)?"
 
@@ -502,7 +506,7 @@ class Trade:
             same["tier"] = min(same["tier"], mod["tier"]) if same["tier"] and mod["tier"] else None
             if value is not None:
                 same["value"] = (same["value"] or 0) + value
-        must, compared = [], []
+        must, compared, filler = [], [], []
         for ids, stat in totals.items():
             value, limit = stat["value"], {}
             is_key = bool(KEY.search(stat["key"]))
@@ -512,9 +516,12 @@ class Trade:
             if value is not None:
                 edge = value if is_key else round(value * 0.85, 2)
                 limit = {"value": {"min": edge} if value >= 0 else {"max": edge}}
-            (must if is_key else compared).append([{"id": i, **limit} for i in ids])
+            group = must if is_key else filler if FILLER.search(stat["key"]) else compared
+            group.append([{"id": i, **limit} for i in ids])
         if resist >= 25:
             compared.append([{"id": PSEUDO_RES, "value": {"min": round(resist * 0.85)}}])
+        while filler and len(must) + len(compared) < 3:
+            compared.append(filler.pop(0))
         return must, compared
 
     def price(self, text, skip_account=""):
@@ -565,14 +572,14 @@ class Trade:
             base["type"] = item["base"]
         groups = [self.group(alternatives, 1) for alternatives in must]
         levels, total = [], len(compared)
-        if item["category"].startswith("weapon") and item["base"] in self.bases():
-            # A weapon's type decides much of its price, so compare with the same type first.
-            need = total if total < 3 else total - 1
+        if (item["category"].startswith("weapon") or item["category"] == "armour.quiver") and item["base"] in self.bases():
+            # The type of a weapon or quiver decides much of its price, so compare with the same type first.
+            need = total
             stats = groups + ([self.group([f for alt in compared for f in alt], need)] if need else [])
             label = f"Same type, {need + len(must)} of {total + len(must)} stats match"
             levels.append(self.level({**base, "type": item["base"], "stats": stats}, label, skip_account))
             found = levels[0]["listings"]
-            if len(found) >= 3 and (ceiling(found) < self.worth or levels[0]["total"] >= 150 or need < 2):
+            if len(found) >= 3 and (settled(levels[0], self.worth) or need < 2):
                 return {"levels": levels, "exact": False}
             if len(found) >= 3:
                 stats = groups + [self.group([f for alt in compared for f in alt], need - 1)]
@@ -580,8 +587,7 @@ class Trade:
                 levels.append(self.level({**base, "type": item["base"], "stats": stats}, label, skip_account))
                 return {"levels": levels, "exact": False}
         floor = max(total - 2, 1 if must or total < 3 else 2)
-        # Hardly anything matches five or more stats at once, so don't spend a search on that.
-        start = total - 1 if total > 4 else total
+        start = total
         for need in range(start, floor - 1, -1) if total else [0]:
             stats = groups + ([self.group([f for alt in compared for f in alt], need)] if need else [])
             label = f"{need + len(must)} of {total + len(must)} stats match"
@@ -590,7 +596,7 @@ class Trade:
             if len(prices) < 3:
                 continue
             # Few exact matches mean picky sellers, so a price that matters gets checked one step wider.
-            if ceiling(levels[-1]["listings"]) < self.worth or levels[-1]["total"] >= 150 or len(levels) > 1:
+            if settled(levels[-1], self.worth) or len(levels) > 1:
                 break
         return {"levels": levels, "exact": False}
 
@@ -627,6 +633,12 @@ def ceiling(listings):
     prices = sorted(x["chaos"] for x in (proven or instant or listings))
     # One seller far below the rest may just want it gone, so let the second one count a little.
     return prices[0] ** 0.7 * prices[1] ** 0.3 if len(prices) > 1 else prices[0]
+
+
+def settled(level, worth):
+    """True when a search already says enough: junk, plenty of listings, or sellers who agree on the price."""
+    prices = sorted(x["chaos"] for x in level["listings"])
+    return ceiling(level["listings"]) < worth or level["total"] >= 150 or prices[2] <= 1.5 * prices[0]
 
 
 def category_of(item_class):
