@@ -3,9 +3,9 @@
 Copy an item in game (Ctrl+C, or a controller button mapped to it) and its price
 appears on top of the game. Every item is also saved to scanned-items.txt.
 
-When the quick price is unsure, it looks for closer matches and asks Claude by itself.
+Magic and rare items that could be worth something get a second opinion from Claude or Gemini.
 
-Optional, off by default: Claude can read the item from a Steam screenshot instead
+Optional, off by default: the AI can read the item from a Steam screenshot instead
 ("read_screenshots"). It can misread numbers.
 
 It only reads the clipboard after YOU copy something. It never touches the game,
@@ -16,6 +16,7 @@ Item prices come from the official trade site, currency prices from poe.ninja. M
 import base64
 import ctypes
 import json
+import os
 import queue
 import re
 import shutil
@@ -25,14 +26,22 @@ import sys
 import threading
 import time
 import tkinter as tk
+import urllib.error
+import urllib.request
 from datetime import datetime
 from pathlib import Path
 
 import hud
+import trade
 from trade import Trade, TradeError
 
 HERE = Path(__file__).resolve().parent
-STOPFILE = HERE / ".stop"
+FROZEN = getattr(sys, "frozen", False)  # running as the .exe
+DATA = Path(os.environ["LOCALAPPDATA"]) / "PoE2 Price Overlay" if FROZEN else HERE
+DATA.mkdir(parents=True, exist_ok=True)
+trade.CACHE = DATA / "cache"
+SETTINGS = DATA / "settings.json"
+STOPFILE = DATA / ".stop"
 CONFIG = {
     "league": "",            # empty: the current softcore league
     "list_at_chaos": 2,      # green from this value
@@ -42,12 +51,22 @@ CONFIG = {
     "text_size": 15,
     "my_account": "",        # like Name#1234: your own listings are left out of the comparison
     "read_screenshots": False,  # off: reading items from pictures can get them wrong
-    "ask_claude": True,      # let Claude decide when the quick price is unsure
+    "ai": "auto",            # second opinions: auto, claude, gemini or none
+    "gemini_key": "",        # from aistudio.google.com/apikey (or the GEMINI_API_KEY variable)
+    "gemini_model": "gemini-4-hydrogen",
 }
-try:
-    CONFIG.update(json.loads((HERE / "settings.json").read_text(encoding="utf-8")))
-except (OSError, ValueError):
-    pass
+
+
+def saved_settings():
+    try:
+        return json.loads(SETTINGS.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return {}
+
+
+CONFIG.update(saved_settings())
+if CONFIG.get("ask_claude") is False:  # the name of this setting before Gemini was added
+    CONFIG["ai"] = "none"
 STEAM_SHOTS = Path(r"C:\Program Files (x86)\Steam\userdata")  # */760/remote/2694490/screenshots
 
 user32 = ctypes.windll.user32
@@ -100,14 +119,14 @@ def kind_of(chaos):
 
 
 def headline(result):
-    """One line of plain text for the saved list, the shop and Claude."""
+    """One line of plain text for the saved list, the shop and the AI."""
     if result.get("chaos") is None:
         return result["title"]
     return f"{result['kind'].upper()}: {hud.number(result['chaos'])} chaos"
 
 
 def verdict(data):
-    """Turn a price check into what the overlay shows. "unsure" means Claude should have a look."""
+    """Turn a price check into what the overlay shows. "unsure" means the AI should have a look."""
     if "each" in data:
         total = data["each"] * data["count"]
         detail = f"{data['count']} x {data['each']:.2f} chaos each" if data["count"] > 1 else "Price for one"
@@ -115,7 +134,7 @@ def verdict(data):
 
     levels = [level for level in data["levels"] if level["listings"]]
     if not levels:
-        # Never let Claude price this: without listings it could only make a number up.
+        # Never let an AI price this: without listings it could only make a number up.
         return {"kind": "info", "title": "No price found", "detail": "Nothing like it is listed. Check the trade site",
                 "unsure": False}
     # The closest match with enough listings to trust, else the loosest one.
@@ -128,7 +147,7 @@ def verdict(data):
     if data["exact"]:
         return {**result, "unsure": len(prices) < 3 and value >= maybe}
     closer = [x["chaos"] for level in levels[: levels.index(used)] for x in level["listings"]]
-    # Claude looks at everything that could be worth something. Plain junk is left alone.
+    # The AI looks at everything that could be worth something. Plain junk is left alone.
     return {**result, "unsure": max([value, statistics.median(prices), *closer]) >= maybe}
 
 
@@ -142,7 +161,7 @@ def plain_answer(text):
 
 
 def describe(levels):
-    """The listings behind a price, as text for Claude."""
+    """The listings behind a price, as text for the AI."""
     return [
         f"{level['label']}: {level['total']} listed. Cheapest:\n"
         + "\n".join(f"{x['chaos']:.1f} chaos | {x['base']} lvl {x['level']} | " + "; ".join(x["mods"])
@@ -151,7 +170,7 @@ def describe(levels):
     ]
 
 
-CLAUDE_PROMPT = """You price Path of Exile 2 items for a player who sells in an instant-buyout shop.
+PRICE_PROMPT = """You price Path of Exile 2 items for a player who sells in an instant-buyout shop.
 You get the item and live listings of similar items, cheapest first. Prices are asking prices, so
 the cheapest comparable ones matter most and high outliers mean little. Judge whether this item is
 better or worse than each listing. Pick a price that should sell within a day.
@@ -186,41 +205,95 @@ Item Level: <number>
 If no item text box is visible, answer with only: NO ITEM"""
 
 
-def run_claude(args, stdin, timeout=90):
-    exe = shutil.which("claude") or str(Path.home() / ".local/bin/claude.exe")
-    return subprocess.run(
-        [exe, "-p", "--model", "sonnet", "--tools", "", "--strict-mcp-config", "--setting-sources", "",
-         "--no-session-persistence", *args],
-        input=stdin, capture_output=True, text=True, encoding="utf-8", timeout=timeout,
-        cwd=HERE, creationflags=subprocess.CREATE_NO_WINDOW,
+class AIError(Exception):
+    """A reason the player can do something about."""
+
+
+def claude_path():
+    local = Path.home() / ".local/bin/claude.exe"
+    return shutil.which("claude") or (str(local) if local.exists() else None)
+
+
+def gemini_key():
+    return (CONFIG["gemini_key"] or os.environ.get("GEMINI_API_KEY", "")).strip()
+
+
+def which_ai():
+    """"Claude", "Gemini" or None, from the settings and what is available."""
+    choice = str(CONFIG["ai"]).lower()
+    if choice == "auto":
+        return "Claude" if claude_path() else "Gemini" if gemini_key() else None
+    return {"claude": "Claude", "gemini": "Gemini"}.get(choice)
+
+
+def run_claude(system, text, image=None):
+    if not claude_path():
+        raise AIError("Claude Code isn't installed")
+    args, stdin = [], text
+    if image:
+        picture = {"type": "base64", "media_type": image[0], "data": image[1]}
+        content = [{"type": "image", "source": picture}, {"type": "text", "text": text}]
+        stdin = json.dumps({"type": "user", "message": {"role": "user", "content": content}}) + "\n"
+        args = ["--input-format", "stream-json", "--output-format", "stream-json", "--verbose"]
+    out = subprocess.run(
+        [claude_path(), "-p", "--model", "sonnet", "--tools", "", "--strict-mcp-config", "--setting-sources", "",
+         "--no-session-persistence", *args, "--system-prompt", system],
+        input=stdin, capture_output=True, text=True, encoding="utf-8", timeout=90,
+        cwd=DATA, creationflags=subprocess.CREATE_NO_WINDOW,
     ).stdout
-
-
-def read_screenshot(path):
-    """Item text from a game screenshot, or None when no item box is visible."""
-    kind = "image/png" if path.suffix.lower() == ".png" else "image/jpeg"
-    image = {"type": "base64", "media_type": kind, "data": base64.b64encode(path.read_bytes()).decode()}
-    message = {
-        "type": "user",
-        "message": {
-            "role": "user",
-            "content": [{"type": "image", "source": image}, {"type": "text", "text": "Transcribe the item."}],
-        },
-    }
-    out = run_claude(
-        ["--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
-         "--system-prompt", READ_PROMPT],
-        json.dumps(message) + "\n",
-    )
+    if not image:
+        return out
     for line in out.splitlines():
         try:
             event = json.loads(line)
         except ValueError:
             continue
         if event.get("type") == "result":
-            found = re.search(r"Item Class:.*", event.get("result") or "", re.S)
-            return found.group(0).replace("```", "").strip() if found else None
+            return event.get("result") or ""
     raise RuntimeError("no answer")
+
+
+def run_gemini(system, text, image=None):
+    if not gemini_key():
+        raise AIError("Your Gemini key is missing")
+    parts = [{"type": "text", "text": text}]
+    if image:
+        parts.insert(0, {"type": "image", "mime_type": image[0], "data": image[1]})
+    body = {"model": CONFIG["gemini_model"], "system_instruction": system, "input": parts, "store": False,
+            "generation_config": {"thinking_level": "low"}}
+    request = urllib.request.Request(
+        "https://generativelanguage.googleapis.com/v1beta/interactions", data=json.dumps(body).encode(),
+        headers={"Content-Type": "application/json", "Api-Revision": "2026-05-20", "x-goog-api-key": gemini_key()},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=60) as reply:
+            answer = json.load(reply)
+    except urllib.error.HTTPError as error:
+        reason = error.read().decode("utf-8", "replace")
+        if error.code in (401, 403) or "API key" in reason or "API_KEY" in reason:
+            raise AIError("Google didn't accept your Gemini key") from None
+        if error.code == 429:
+            raise AIError("Gemini's limit is used up for now") from None
+        if error.code == 404:
+            raise AIError("Google doesn't know that Gemini model") from None
+        raise
+    texts = [part["text"] for step in answer.get("steps") or [] if step.get("type") == "model_output"
+             for part in step.get("content") or [] if part.get("type") == "text"]
+    if not texts:
+        raise RuntimeError("no answer")
+    return "".join(texts)
+
+
+def run_ai(system, text, image=None):
+    return (run_gemini if which_ai() == "Gemini" else run_claude)(system, text, image)
+
+
+def read_screenshot(path):
+    """Item text from a game screenshot, or None when no item box is visible."""
+    kind = "image/png" if path.suffix.lower() == ".png" else "image/jpeg"
+    reply = run_ai(READ_PROMPT, "Transcribe the item.", (kind, base64.b64encode(path.read_bytes()).decode()))
+    found = re.search(r"Item Class:.*", reply, re.S)
+    return found.group(0).replace("```", "").strip() if found else None
 
 
 def screenshots():
@@ -229,26 +302,26 @@ def screenshots():
     )
 
 
-def ask_claude(text, result, levels):
-    """The same result with Claude's price and reason."""
+def ask_ai(text, result, levels):
+    """The same result with the AI's price and reason."""
     matches = "\n\n".join(describe(levels))
     question = f"ITEM\n{text}\n\nQUICK CHECK\n{headline(result)}. {result['detail']}\n\nCLOSER MATCHES\n{matches}"
-    reply = run_claude(["--system-prompt", CLAUDE_PROMPT], question)
+    reply = run_ai(PRICE_PROMPT, question)
     answer = json.loads(re.search(r"\{.*\}", reply, re.S).group(0))
     price = float(answer["price_chaos"])
-    return {**result, "kind": kind_of(price), "chaos": price, "note": f"Claude: {str(answer.get('reason', ''))[:110]}"}
+    return {**result, "kind": kind_of(price), "chaos": price, "note": f"{which_ai()}: {str(answer.get('reason', ''))[:110]}"}
 
 
 def save(text, result):
     stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
     name = ", ".join(n for n in item_title(text)[:2] if n)
     notes = " | ".join(x for x in (result.get("detail"), result.get("note")) if x)
-    with (HERE / "scanned-items.txt").open("a", encoding="utf-8") as f:
+    with (DATA / "scanned-items.txt").open("a", encoding="utf-8") as f:
         f.write(f"##### {stamp} | {name} | {headline(result)} | {notes}\n{text.strip()}\n\n")
 
 
 START = {"name": "Price overlay", "rarity": "Currency", "title": "Copy an item to price it",
-         "detail": "Start it again to turn it off"}
+         "detail": "Open it again for settings or to turn it off" if FROZEN else "Start it again to turn it off"}
 
 
 class Pricer(threading.Thread):
@@ -287,8 +360,10 @@ class Pricer(threading.Thread):
 
     def second_opinion(self, text, result, levels):
         try:
-            result = ask_claude(text, result, levels)
+            result = ask_ai(text, result, levels)
             self.cache[text] = (time.time(), result)
+        except AIError as error:
+            result = {**result, "note": f"{error}. Quick price only"}
         except Exception:
             result = {**result, "note": "Quick price only, could be worth more"}
         save(text, result)
@@ -307,8 +382,8 @@ class Pricer(threading.Thread):
         data = self.trade.price(text, CONFIG["my_account"])
         result = {**verdict(data), "text": text}
         self.find_picture(text)
-        if result["unsure"] and CONFIG["ask_claude"]:
-            self.show(text, {**result, "note": "Asking Claude for a second opinion"}, busy=True)
+        if result["unsure"] and which_ai():
+            self.show(text, {**result, "note": f"Asking {which_ai()} for a second opinion"}, busy=True)
             threading.Thread(target=self.second_opinion, args=(text, result, data["levels"]), daemon=True).start()
             return
         self.cache[text] = (time.time(), result)
@@ -342,11 +417,7 @@ class Pricer(threading.Thread):
 
 class Overlay:
     def __init__(self):
-        try:
-            ctypes.windll.shcore.SetProcessDpiAwareness(1)  # sharp on scaled screens
-            dpi = user32.GetDpiForSystem()
-        except (OSError, AttributeError):
-            dpi = 96
+        dpi = sharp_text()
         self.root = tk.Tk()
         self.root.withdraw()
         self.root.overrideredirect(True)
@@ -378,6 +449,9 @@ class Overlay:
                 size = path.stat().st_size
                 time.sleep(0.2)
             text = read_screenshot(path)
+        except AIError as error:
+            say("error", "Couldn't read that", str(error))
+            return
         except Exception:
             say("error", "Couldn't read that", "Try once more")
             return
@@ -457,8 +531,55 @@ def already_running():
     return ctypes.get_last_error() == 183
 
 
+def sharp_text():
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)  # sharp on scaled screens, harmless the second time
+        return user32.GetDpiForSystem()
+    except (OSError, AttributeError):
+        return 96
+
+
+def start_window(running):
+    """The .exe has no settings file to edit, so it opens a window first."""
+    import panel
+
+    action, changes = panel.ask(CONFIG, running, lambda: os.startfile(DATA))
+    if not action:
+        sys.exit()
+    CONFIG.update(changes)
+    SETTINGS.write_text(json.dumps({**saved_settings(), **changes}, indent=2), encoding="utf-8")
+    if running:
+        STOPFILE.touch()
+        for _ in range(50):  # the running overlay removes the file when it closes
+            if not STOPFILE.exists():
+                break
+            time.sleep(0.1)
+    if action == "stop":
+        sys.exit()
+
+
+def self_test(report):
+    """Used when building the .exe: draw a box, reach the price sites and write down how it went."""
+    card = {"name": "Self test", "base": "Amethyst Ring", "rarity": "Rare", "kind": "sell", "chaos": 12, "detail": "ok"}
+    canvas = hud.draw(card, hud.Pen(1))
+    lines = [f"box {canvas.width}x{canvas.height}", f"tk {tk.Tk().tk.call('info', 'patchlevel')}"]
+    try:
+        client = Trade()
+        lines.append(f"{client.league}: 1 divine = {client.rates()['divine']:.1f} chaos")
+    except Exception as error:
+        lines.append(f"online check failed: {type(error).__name__}: {error}")
+    Path(report).write_text("\n".join(lines), encoding="utf-8")
+
+
 if __name__ == "__main__":
-    if already_running():
+    if "--self-test" in sys.argv:
+        self_test(sys.argv[-1])
+        sys.exit()
+    sharp_text()
+    running = already_running()
+    if FROZEN:
+        start_window(running)
+    elif running:
         STOPFILE.touch()  # second start turns it off
         sys.exit()
     STOPFILE.unlink(missing_ok=True)

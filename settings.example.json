@@ -6,6 +6,7 @@
   "show_seconds": 12,
   "position": "top",
   "text_size": 15,
-  "ask_claude": true,
+  "ai": "auto",
+  "gemini_key": "",
   "read_screenshots": false
 }

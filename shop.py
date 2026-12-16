@@ -38,10 +38,10 @@ for text, mine in items:
         if not result:
             data = patient(trade.price, text, account)
             result = overlay.verdict(data)
-        if result.get("unsure") and overlay.CONFIG["ask_claude"]:
+        if result.get("unsure") and overlay.which_ai():
             try:
-                result = overlay.ask_claude(text, result, data["levels"])
-            except Exception:  # no Claude, or no usable answer: keep the quick price
+                result = overlay.ask_ai(text, result, data["levels"])
+            except Exception:  # no AI, or no usable answer: keep the quick price
                 result["note"] = "could be worth more"
     except overlay.TradeError as error:
         result = {"title": "NOT PRICED", "detail": str(error)}

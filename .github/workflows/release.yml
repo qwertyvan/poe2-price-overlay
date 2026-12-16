@@ -1,0 +1,35 @@
+name: Build the .exe
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: pip install pyinstaller==6.22.3
+      - run: pyinstaller --onefile --noconsole --name PoE2-Price-Overlay --icon icon.ico overlay.pyw
+      - name: Test it
+        run: |
+          $test = Start-Process dist/PoE2-Price-Overlay.exe -ArgumentList "--self-test", "$pwd/report.txt" -PassThru
+          if (-not $test.WaitForExit(120000)) { $test.Kill(); throw "The .exe did not finish its test" }
+          Get-Content report.txt
+          if (-not (Select-String -Quiet "^box " report.txt)) { throw "The .exe could not draw the overlay" }
+      - name: Publish it
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $hash = (Get-FileHash dist/PoE2-Price-Overlay.exe).Hash.ToLower()
+          "Download **PoE2-Price-Overlay.exe** below and double-click it. Nothing else to install.`n`nWindows may warn about an unknown publisher, because the file isn't signed. GitHub built it from the code in this repo.`n`nSHA-256: ``$hash``" | Set-Content notes.md
+          gh release create $env:GITHUB_REF_NAME dist/PoE2-Price-Overlay.exe --title "PoE2 Price Overlay $env:GITHUB_REF_NAME" --notes-file notes.md
