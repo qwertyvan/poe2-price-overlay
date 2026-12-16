@@ -80,7 +80,7 @@ py shop.py
 
 ## Good to know
 
-- Prices are estimates based on what people are asking, not on what items sold for.
+- Prices are estimates. Nobody can see what items really sold for, so the overlay looks at comparable items that are still unsold: if an equal or better one has been up for hours, yours is worth less than that. Rare items can still be off by two times or more.
 - It only reads the clipboard. It doesn't read the game's memory, press keys or trade for you.
 - The trade site allows about 30 searches in 5 minutes, shared with your browser. A rare item takes one to three. When the limit hits, the overlay keeps your items in line and prices them by itself once it's over.
 - Prices are remembered for two hours.

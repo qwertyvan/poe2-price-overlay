@@ -2,6 +2,7 @@
 
 Items come from the official trade site, currency and other stackables from poe.ninja.
 """
+import calendar
 import hashlib
 import json
 import re
@@ -57,6 +58,15 @@ DEFENCE = re.compile(r"^#%? (increased|to) (maximum )?(armour|evasion|energy shi
 WEAPON_DAMAGE = re.compile(
     r"^#% increased (physical|elemental) damage$|^adds # to # \w+ damage$|^#% increased attack speed$"
     r"|^# to accuracy rating$")
+# Rolls below these add next to nothing to a price. Used when the item text doesn't show tiers.
+WEAK_BELOW = {
+    "# to maximum life": 50, "# to maximum mana": 60, "# to strength": 20, "# to dexterity": 20, "# to intelligence": 20,
+    "# to all attributes": 8, "# to accuracy rating": 150, "#% increased spell damage": 20,
+    "#% increased mana regeneration rate": 30, "#% to chaos resistance": 10, "gain # mana per enemy killed": 15,
+    "gain # life per enemy killed": 40, "#% increased maximum energy shield": 20, "#% increased armour": 20,
+    "#% increased evasion rating": 20, "#% increased rarity of items found": 10,
+}
+WEAK_TIER = 6  # tier 1 is the best
 NUMBER = r"[+-]?\d+(?:\.\d+)?"
 
 
@@ -333,6 +343,7 @@ class Trade:
             "account": row["listing"]["account"]["name"],
             "name": item.get("name") or "", "base": item.get("baseType") or item.get("typeLine") or "",
             "level": level, "mods": mod_lines(item),
+            "hours": hours_since(row["listing"].get("indexed")), "instant": row["listing"].get("fee") is not None,
         }
 
     def listings(self, found, skip_account=""):
@@ -421,7 +432,7 @@ class Trade:
         return item
 
     def parse_mods(self, section, category):
-        mods, domain, i = [], None, 0
+        mods, domain, tier, i = [], None, None, 0
         while i < len(section):
             line = section[i]
             header = re.match(r"\{ (.*?)(?:Modifier|Enhancement)", line)
@@ -429,6 +440,8 @@ class Trade:
                 words = header.group(1).lower().split()
                 domain = next((w for w in words if w in (
                     "implicit", "unique", "fractured", "crafted", "desecrated", "enchant", "rune")), "explicit")
+                shown = re.search(r"\(Tier: (\d+)\)", line)
+                tier = int(shown[1]) if shown else None
                 i += 1
                 continue
             own = domain or "explicit"
@@ -442,7 +455,7 @@ class Trade:
                 i += bool(found)
             found = found or self.find_stat(line, own, category)
             if found:
-                mods.append({"domain": own, "key": found[0], "ids": found[1], "value": found[2]})
+                mods.append({"domain": own, "key": found[0], "ids": found[1], "value": found[2], "tier": tier})
             i += 1
         return mods
 
@@ -485,18 +498,22 @@ class Trade:
                 continue  # already in the armour, evasion and energy shield filters
             if item["category"].startswith("weapon") and item["category"] not in CASTER and WEAPON_DAMAGE.match(key):
                 continue  # already in the damage per second filter
-            same = totals.setdefault(tuple(mod["ids"]), {"key": key, "value": None})
+            same = totals.setdefault(tuple(mod["ids"]), {"key": key, "value": None, "tier": mod["tier"]})
+            same["tier"] = min(same["tier"], mod["tier"]) if same["tier"] and mod["tier"] else None
             if value is not None:
                 same["value"] = (same["value"] or 0) + value
         must, compared = [], []
         for ids, stat in totals.items():
             value, limit = stat["value"], {}
             is_key = bool(KEY.search(stat["key"]))
+            weak = stat["tier"] >= WEAK_TIER if stat["tier"] else (value or 0) < WEAK_BELOW.get(stat["key"], 0)
+            if weak and not is_key:
+                continue  # asking for junk rolls would only find luxury items that happen to have them too
             if value is not None:
                 edge = value if is_key else round(value * 0.85, 2)
                 limit = {"value": {"min": edge} if value >= 0 else {"max": edge}}
             (must if is_key else compared).append([{"id": i, **limit} for i in ids])
-        if resist >= 15:
+        if resist >= 25:
             compared.append([{"id": PSEUDO_RES, "value": {"min": round(resist * 0.85)}}])
         return must, compared
 
@@ -554,7 +571,13 @@ class Trade:
             stats = groups + ([self.group([f for alt in compared for f in alt], need)] if need else [])
             label = f"Same type, {need + len(must)} of {total + len(must)} stats match"
             levels.append(self.level({**base, "type": item["base"], "stats": stats}, label, skip_account))
-            if len(levels[0]["listings"]) >= 5:
+            found = levels[0]["listings"]
+            if len(found) >= 3 and (ceiling(found) < self.worth or levels[0]["total"] >= 150 or need < 2):
+                return {"levels": levels, "exact": False}
+            if len(found) >= 3:
+                stats = groups + [self.group([f for alt in compared for f in alt], need - 1)]
+                label = f"Same type, {need - 1 + len(must)} of {total + len(must)} stats match"
+                levels.append(self.level({**base, "type": item["base"], "stats": stats}, label, skip_account))
                 return {"levels": levels, "exact": False}
         floor = max(total - 2, 1 if must or total < 3 else 2)
         # Hardly anything matches five or more stats at once, so don't spend a search on that.
@@ -564,8 +587,10 @@ class Trade:
             label = f"{need + len(must)} of {total + len(must)} stats match"
             levels.append(self.level({**base, "stats": stats}, label, skip_account))
             prices = sorted(x["chaos"] for x in levels[-1]["listings"])
-            junk = len(prices) >= 3 and statistics.median(prices[:5]) < 0.5 * self.worth
-            if junk or len(prices) >= 5 and levels[-1]["total"] >= 12:
+            if len(prices) < 3:
+                continue
+            # Few exact matches mean picky sellers, so a price that matters gets checked one step wider.
+            if ceiling(levels[-1]["listings"]) < self.worth or levels[-1]["total"] >= 150 or len(levels) > 1:
                 break
         return {"levels": levels, "exact": False}
 
@@ -582,6 +607,26 @@ class Trade:
         """Everything an account has listed, as (game text, listing)."""
         query = {"filters": {"trade_filters": {"filters": {"account": {"input": account}}}}}
         return [(game_text(row["item"]), self.listing(row)) for row in self.fetch(self.search(query, "desc", "any"), 100)]
+
+
+def hours_since(stamp):
+    try:
+        return max(0.0, (time.time() - calendar.timegm(time.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ"))) / 3600)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def ceiling(listings):
+    """The most an item can be worth when these comparable ones are for sale, in chaos.
+
+    Anyone can buy an instant buyout at once. One that is as good and still there after an hour shows
+    that nobody pays more. Listings that need a message to the seller can be bait, so they count last.
+    """
+    instant = [x for x in listings if x["instant"]]
+    proven = [x for x in instant if x["hours"] >= 1]
+    prices = sorted(x["chaos"] for x in (proven or instant or listings))
+    # One seller far below the rest may just want it gone, so let the second one count a little.
+    return prices[0] ** 0.7 * prices[1] ** 0.3 if len(prices) > 1 else prices[0]
 
 
 def category_of(item_class):
@@ -611,7 +656,14 @@ def game_text(item):
             kind = clean(prop["name"])
     head = [f"Item Class: {kind}", f"Rarity: {item.get('rarity') or 'Rare'}"]
     head += [n for n in (item.get("name"), item.get("typeLine") or item.get("baseType")) if n]
-    parts = [head, props, [f"Item Level: {item.get('ilvl', 0)}"], mod_lines(item, tagged=True)]
+    parts = [head, props, [f"Item Level: {item.get('ilvl', 0)}"]]
+    for kind in ("implicit", "enchant", "rune", "fractured", "explicit", "desecrated", "crafted"):
+        lines = []
+        for mod in item.get(f"{kind}Mods") or []:
+            tiers = re.findall(r"\d+", " ".join(str(m.get("tier") or "") for m in mod.get("mods") or [])) if isinstance(mod, dict) else []
+            lines.append(f"{{ {'' if kind == 'explicit' else kind.title() + ' '}Modifier" + (f" (Tier: {min(map(int, tiers))})" if tiers else "") + " }")
+            lines.append(clean(mod["description"] if isinstance(mod, dict) else mod).replace("\n", " "))
+        parts.append(lines)
     parts.append(["Corrupted"] if item.get("corrupted") else [])
     parts.append(["Unidentified"] if item.get("identified") is False else [])
     return "\n--------\n".join("\n".join(p) for p in parts if p)
