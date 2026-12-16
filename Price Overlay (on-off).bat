@@ -1,8 +1,14 @@
 @echo off
-set "PY=%~dp0..\poe2brain\.venv\Scripts\pythonw.exe"
-if not exist "%PY%" (
-  echo poe2brain was not found next to this folder. See "Set up" in README.md.
-  pause
-  exit /b 1
+cd /d "%~dp0"
+where uvw >nul 2>nul
+if not errorlevel 1 (
+  start "" uvw run --no-project --python ">=3.11" overlay.pyw
+  exit /b
 )
-start "" "%PY%" "%~dp0overlay.pyw"
+where pyw >nul 2>nul
+if not errorlevel 1 (
+  start "" pyw -3 overlay.pyw
+  exit /b
+)
+echo Python was not found. Install it from https://www.python.org/downloads/ and try again.
+pause

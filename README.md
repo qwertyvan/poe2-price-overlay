@@ -6,20 +6,15 @@ Copy an item in Path of Exile 2 and its price shows up on top of the game. Made 
 - **Yellow:** maybe (1 Chaos or more)
 - **Grey:** skip it
 
-Prices come from live listings on the official trade site. Orbs and runes show the price each and for the whole stack. When a price is unclear, the overlay can look for closer matches and ask Claude for a second opinion.
+Item prices come from live listings on the official trade site, currency prices from [poe.ninja](https://poe.ninja/poe2). Orbs and runes show the price each and for the whole stack. When a price is unclear, the overlay can ask Claude for a second opinion.
 
 ## Set up
 
-You need [Git](https://git-scm.com/) and [uv](https://docs.astral.sh/uv/). The overlay gets its prices through [poe2brain](https://github.com/lifan-builds/poe2brain), which has to sit **next to** this folder:
+1. Install [Python](https://www.python.org/downloads/) 3.11 or newer. Nothing else is needed.
+2. Download this repo (**Code → Download ZIP**) and unpack it.
+3. Double-click `Price Overlay (on-off).bat`. Double-click it again to turn the overlay off.
 
-```powershell
-git clone https://github.com/lifan-builds/poe2brain.git
-git clone https://github.com/qwertyvan/poe2-price-overlay.git
-cd poe2brain
-uv sync
-```
-
-Then double-click `Price Overlay (on-off).bat`. Double-click it again to turn the overlay off.
+If you have [uv](https://docs.astral.sh/uv/), you can skip step 1: the launcher uses it.
 
 Run the game in borderless or windowed mode so the overlay can show on top of it.
 
@@ -39,6 +34,7 @@ Copy `settings.example.json` to `settings.json`, change what you want and restar
 
 | Setting | What it does | Default |
 |---|---|---|
+| `league` | League name, like `Standard`. Empty means the current softcore league | empty |
 | `my_account` | Your account name (`Name#1234`), so your own listings are ignored | empty |
 | `list_at_chaos` | Green from this price | `2` |
 | `maybe_at_chaos` | Yellow from this price | `1` |
@@ -57,20 +53,18 @@ Asking Claude needs [Claude Code](https://claude.com/claude-code) installed and 
 Set `my_account`, then run this from this folder. It takes a few minutes:
 
 ```powershell
-..\poe2brain\.venv\Scripts\python.exe shop.py
+py shop.py
 ```
 
 ## Good to know
 
 - Prices are estimates based on what people are asking, not on what items sold for.
 - It only reads the clipboard. It doesn't read the game's memory, press keys or trade for you.
-- The trade site limits how often you can search. When that happens the overlay waits and tries again.
-- Turn the overlay off before updating poe2brain.
+- The trade site limits how often you can search. It allows about 30 searches in 5 minutes, shared with your browser. The overlay slows down to stay under that, and tells you when you have to wait.
+- Only works with the game in English.
 
 ## License
 
-[MIT](LICENSE) for the code in this repo.
+[MIT](LICENSE)
 
-poe2brain is a separate program by lifan-builds under GPL-3.0-only with its own attribution terms. It isn't included here. If you distribute the two together, the GPL applies to the combined work.
-
-This is an unofficial fan project, not affiliated with or endorsed by Grinding Gear Games, lifan-builds or Anthropic.
+This is an unofficial fan project, not affiliated with or endorsed by Grinding Gear Games, poe.ninja or Anthropic.

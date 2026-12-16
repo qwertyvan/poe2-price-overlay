@@ -11,13 +11,11 @@ Optional, off by default: Claude can read the item from a Steam screenshot inste
 It only reads the clipboard after YOU copy something. It never touches the game,
 never reads its memory and never presses a key.
 
-MIT licensed. Prices come from poe2brain by lifan-builds
-(https://github.com/lifan-builds/poe2brain), a separate GPL-3.0-only program you install yourself.
+Item prices come from the official trade site, currency prices from poe.ninja. MIT licensed.
 """
 import base64
 import ctypes
 import json
-import os
 import queue
 import re
 import shutil
@@ -30,9 +28,12 @@ import tkinter as tk
 from datetime import datetime
 from pathlib import Path
 
+from trade import Trade, TradeError
+
 HERE = Path(__file__).resolve().parent
 STOPFILE = HERE / ".stop"
 CONFIG = {
+    "league": "",            # empty: the current softcore league
     "list_at_chaos": 2,      # green from this value
     "maybe_at_chaos": 1,     # yellow from this value
     "show_seconds": 12,      # how long a price stays up
@@ -47,7 +48,6 @@ try:
 except (OSError, ValueError):
     pass
 STEAM_SHOTS = Path(r"C:\Program Files (x86)\Steam\userdata")  # */760/remote/2694490/screenshots
-os.environ.setdefault("POE2BRAIN_NO_AUTO_UPDATE", "1")
 
 GREEN, YELLOW, GREY, RED, WHITE, BG = "#5fe07a", "#ffd75e", "#a8a8a8", "#ff7b6b", "#f2f2f2", "#14110e"
 
@@ -92,37 +92,37 @@ def item_name(text):
     return "Item"
 
 
-def verdict(data, chaos_rate):
+def verdict(data):
     """Turn a price check into (headline, colour, detail, unsure)."""
-    prices = sorted(
-        x["price_exalted"]
-        for x in data.get("listings") or []
-        if x.get("price_exalted") is not None and x.get("account_name") != CONFIG["my_account"]
-    )
-    total = data.get("total_matches") or 0
-    if not prices:
-        est = data.get("recommended_market_value_exalted") or data.get("estimated_exalted")
-        if not est:
-            return "No similar items listed", YELLOW, "Keep it for now", True
-        prices, total = [est], total or 1
-    # The cheapest few are what a buyer would actually pay.
-    value = statistics.median(prices[:5]) / chaos_rate
-    low = prices[0] / chaos_rate
-    detail = f"{total:,} similar, cheapest {low:.1f} chaos"
-    typical = statistics.median(prices) / chaos_rate
-    ignored = [d for d in data.get("dropped_filters") or [] if "secondary_driver" in d]
-    unsure = value >= CONFIG["maybe_at_chaos"] * 0.95 and (
-        ignored or typical >= max(CONFIG["list_at_chaos"], 2 * value)
-    )
-    if value >= CONFIG["list_at_chaos"]:
+    sell, maybe = CONFIG["list_at_chaos"], CONFIG["maybe_at_chaos"] * 0.95
+    if "each" in data:
+        total = data["each"] * data["count"]
+        colour = GREEN if total >= sell else YELLOW if total >= maybe else GREY
+        return f"{total:.1f} chaos", colour, f"{data['count']} x {data['each']:.2f} chaos each", False
+
+    levels = [level for level in data["levels"] if level["listings"]]
+    if not levels:
+        # Never let Claude price this: without listings it could only make a number up.
+        return "No price found", YELLOW, "Nothing like it is listed. Check the trade site", False
+    # The closest match with enough listings to trust, else the loosest one.
+    used = next((level for level in levels if len(level["listings"]) >= 3), levels[-1])
+    prices = sorted(x["chaos"] for x in used["listings"])
+    value = statistics.median(prices[:5])  # the cheapest few are what a buyer would actually pay
+    detail = f"{used['total']:,} similar, cheapest {prices[0]:.1f} chaos"
+    if value >= sell:
         head, colour = f"SELL: about {value:.0f} chaos", GREEN
-    elif value >= CONFIG["maybe_at_chaos"] * 0.95:
+    elif value >= maybe:
         head, colour = f"MAYBE: about {value:.1f} chaos", YELLOW
     else:
         head, colour = f"SKIP: {value:.1f} chaos", GREY
-    if unsure or (total < 8 and value >= CONFIG["maybe_at_chaos"]):
-        return head, colour, detail, True
-    return head, colour, detail, False
+    if data["exact"]:
+        return head, colour, detail, len(prices) < 3 and value >= maybe
+    closer = [x["chaos"] for level in levels[: levels.index(used)] for x in level["listings"]]
+    unsure = max([value, *closer]) >= maybe and (
+        used is not data["levels"][0] or used["total"] < 8 or statistics.median(prices) >= max(sell, 2 * value)
+        or prices[min(4, len(prices) - 1)] >= max(sell, 4 * prices[0])
+    )
+    return head, colour, detail, bool(unsure)
 
 
 def plain_answer(text):
@@ -134,63 +134,14 @@ def plain_answer(text):
     return None
 
 
-def currency_answer(text, data, chaos_rate):
-    """Orbs, runes and other stackables: price each and for the whole stack, no Claude needed."""
-    each = data.get("recommended_market_value_exalted") or data.get("estimated_exalted")
-    if not each:
-        return None
-    each /= chaos_rate
-    size = re.search(r"Stack Size: ([\d,]+)", text)
-    count = int(size.group(1).replace(",", "")) if size else 1
-    total = each * count
-    colour = GREEN if total >= CONFIG["list_at_chaos"] else YELLOW if total >= CONFIG["maybe_at_chaos"] else GREY
-    return f"{total:.1f} chaos", colour, f"{count} x {each:.2f} chaos each"
-
-
-def close_matches(text, client, chaos_rate):
-    """Listings that share all, or all but one or two, of this item's modifiers."""
-    from poe2brain.trade.item_parser import parse_clipboard_item
-    from poe2brain.trade.link_builder import resolve_slot_or_category, search_trade_stats
-
-    item = parse_clipboard_item(text)
-    stats, count = [], 0
-    for mod in item.mods:
-        domain = str(getattr(mod.domain, "value", mod.domain))
-        if domain in ("implicit", "rune", "enchant") or mod.bonded or not mod.values:
-            continue
-        found = [s for s in search_trade_stats(mod.raw_text)[:1] if s.domain == "explicit"]
-        if not found:
-            continue
-        low = round(sum(mod.values) / len(mod.values) * 0.85, 2)
-        stats += [{"id": i, "value": {"min": low}} for i in found[0].trade_ids]
-        count += 1
-    if count < 2:
-        return []
-    type_filters = {"rarity": {"option": "nonunique"}}
-    try:
-        type_filters["category"] = {"option": resolve_slot_or_category(item.item_class)}
-    except (ValueError, KeyError):
-        type_filters["category"] = None
-    if not type_filters["category"]:
-        del type_filters["category"]
-    out = []
-    for need in range(count, max(count - 3, 1), -1):
-        query = {
-            "stats": [{"type": "count", "value": {"min": need}, "filters": stats}],
-            "filters": {"type_filters": {"filters": type_filters}},
-        }
-        res = client.search(query, status_option="any", sort={"price": "asc"})
-        rows = client.parse_listings(client.fetch(res.result[:10], query_id=res.id))
-        lines = [
-            f"{r.price_exalted / chaos_rate:.1f} chaos | {r.base_type} lvl {r.required_level} | "
-            + "; ".join(r.mod_lines)
-            for r in rows
-            if r.price_exalted is not None and r.account_name != CONFIG["my_account"]
-        ]
-        out.append(f"{need} of {count} modifiers match: {res.total} listed. Cheapest:\n" + "\n".join(lines))
-        if res.total >= 25:
-            break
-    return out
+def describe(levels):
+    """The listings behind a price, as text for Claude."""
+    return [
+        f"{level['label']}: {level['total']} listed. Cheapest:\n"
+        + "\n".join(f"{x['chaos']:.1f} chaos | {x['base']} lvl {x['level']} | " + "; ".join(x["mods"])
+                    for x in level["listings"])
+        for level in levels
+    ]
 
 
 CLAUDE_PROMPT = """You price Path of Exile 2 items for a player who sells in an instant-buyout shop.
@@ -296,91 +247,52 @@ def save(name, head, detail, text):
 class Pricer(threading.Thread):
     def __init__(self, show):
         super().__init__(daemon=True)
-        self.jobs, self.show, self.cache, self.rate = queue.Queue(), show, {}, None
+        self.jobs, self.show, self.cache, self.current = queue.Queue(), show, {}, "Item"
+        self.trade = Trade(CONFIG["league"], on_wait=self.waiting)
 
-    def chaos_rate(self, data):
-        for x in data.get("listings") or []:
-            if x.get("price_currency") == "chaos" and x.get("price_amount") and x.get("price_exalted"):
-                self.rate = x["price_exalted"] / x["price_amount"]
-                return self.rate
-        if not self.rate:
-            from poe2brain.mcp import common
-            from poe2brain.trade.trade2_client import DEFAULT_LEAGUE
+    def waiting(self, seconds):
+        self.show(self.current, f"Trade site busy, {seconds}s", YELLOW, "Will retry by itself", sticky=True)
 
-            self.rate = common.get_trade2_client()._resolve_currency_rates(DEFAULT_LEAGUE)[0]["chaos"]
-        return self.rate
-
-    def matches(self, text, rate):
-        from poe2brain.mcp import common
-
+    def second_opinion(self, text, name, head, colour, detail, levels):
         try:
-            return close_matches(text, common.get_trade2_client(), rate)
-        except Exception:  # the quick check alone is still worth a second look
-            return []
-
-    def second_opinion(self, text, name, head, colour, detail, matches):
-        try:
-            head, colour, detail = ask_claude(text, f"{head}. {detail}", matches)
+            head, colour, detail = ask_claude(text, f"{head}. {detail}", describe(levels))
             self.cache[text] = (time.time(), (head, colour, detail))
         except Exception:
             detail += "\nQuick price only, could be worth more"
         save(name, head, detail.replace("\n", " "), text)
         self.show(name, head, colour, detail)
 
-    def run(self):
-        from poe2brain.mcp.trade_tools import execute_price_check
-        from poe2brain.trade.trade2_client import DEFAULT_LEAGUE
+    def price(self, text, name):
+        self.show(name, "Checking price...", WHITE, "", sticky=True)
+        data = self.trade.price(text, CONFIG["my_account"])
+        head, colour, detail, unsure = verdict(data)
+        if unsure and CONFIG["ask_claude"]:
+            self.show(name, head, colour, detail + "\nAsking Claude...", sticky=True)
+            threading.Thread(
+                target=self.second_opinion, args=(text, name, head, colour, detail, data["levels"]), daemon=True
+            ).start()
+            return
+        self.cache[text] = (time.time(), (head, colour, detail))
+        save(name, head, detail, text)
+        self.show(name, head, colour, detail)
 
+    def run(self):
         while True:
             text = self.jobs.get()
-            name, hit = item_name(text), self.cache.get(text)
-            easy = plain_answer(text)
+            name = self.current = item_name(text)
+            easy, hit = plain_answer(text), self.cache.get(text)
             if easy:
                 self.show(name, *easy)
                 save(name, easy[0], easy[2], text)
-                continue
-            if hit and time.time() - hit[0] < 900:
+            elif hit and time.time() - hit[0] < 900:
                 self.show(name, *hit[1])
-                continue
-            for attempt in range(3):
-                self.show(name, "Checking price...", WHITE, "", sticky=True)
+            else:
                 try:
-                    data = execute_price_check(
-                        text, league=DEFAULT_LEAGUE, roll_tolerance=0.9, securable_only=False, slot=None
-                    )
-                    if data.get("ok") is False:
-                        raise RuntimeError(data.get("error"), data.get("retry_after_seconds"))
-                    rate = self.chaos_rate(data)
-                    head, colour, detail, unsure = verdict(data, rate)
-                    if "Rarity: Currency" in text:
-                        head, colour, detail = currency_answer(text, data, rate) or (head, colour, detail)
-                        unsure = False
-                    if unsure and CONFIG["ask_claude"]:
-                        self.show(name, head, colour, detail + "\nAsking Claude...", sticky=True)
-                        threading.Thread(
-                            target=self.second_opinion,
-                            args=(text, name, head, colour, detail, self.matches(text, rate)),
-                            daemon=True,
-                        ).start()
-                        break
-                    self.cache[text] = (time.time(), (head, colour, detail))
-                    save(name, head, detail, text)
-                    self.show(name, head, colour, detail)
-                    break
+                    self.price(text, name)
                 except Exception as exc:  # shown to the player, then the next item is tried
-                    wait = getattr(exc, "retry_after_seconds", None) or getattr(exc, "retry_after", None)
-                    if wait is None and len(exc.args) > 1 and isinstance(exc.args[1], (int, float)):
-                        wait = exc.args[1]
-                    if wait is None and re.search(r"50\d|timed? ?out|connect", f"{type(exc).__name__} {exc}", re.I):
-                        wait = 4  # the trade site hiccuped, so try again by itself
-                    if wait and attempt < 2:
-                        for left in range(int(wait) + 1, 0, -1):
-                            self.show(name, f"Trade site busy, {left}s", YELLOW, "Will retry by itself", sticky=True)
-                            time.sleep(1)
-                        continue
-                    save(name, "NOT PRICED", str(exc)[:120], text)
-                    self.show(name, "Trade site isn't answering", RED, "Press again in a minute")
-                    break
+                    save(name, "NOT PRICED", f"{type(exc).__name__}: {exc}"[:160], text)
+                    reason = str(exc) if isinstance(exc, TradeError) else "Something went wrong with this item"
+                    self.show(name, "Couldn't price this", RED, reason[:90])
 
 
 class Overlay:
