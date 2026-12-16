@@ -163,15 +163,21 @@ class Trade:
     def data(self, name):
         """The trade site's own lists, kept on disk for a day."""
         if name not in self.memory:
-            file = CACHE / f"{name}.json"
+            file, saved, age = CACHE / f"{name}.json", None, 0
             try:
-                if time.time() - file.stat().st_mtime > 86400:
-                    raise OSError
-                self.memory[name] = json.loads(file.read_text(encoding="utf-8"))
+                saved, age = json.loads(file.read_text(encoding="utf-8")), time.time() - file.stat().st_mtime
             except (OSError, ValueError):
-                self.memory[name] = self.call("data", TRADE + "data/" + name)["result"]
-                CACHE.mkdir(exist_ok=True)
-                file.write_text(json.dumps(self.memory[name]), encoding="utf-8")
+                pass
+            if not saved or age > 86400:
+                try:
+                    fresh = self.call("data", TRADE + "data/" + name)["result"]
+                    CACHE.mkdir(exist_ok=True)
+                    file.write_text(json.dumps(fresh), encoding="utf-8")
+                    saved = fresh
+                except TradeError:
+                    if not saved:  # an old list is better than no prices
+                        raise
+            self.memory[name] = saved
         return self.memory[name]
 
     @property
@@ -368,12 +374,13 @@ class Trade:
     def parse(self, text):
         sections = [[ln.strip() for ln in part.splitlines() if ln.strip()]
                     for part in re.split(r"(?m)^-{4,}\s*$", text.replace("\r\n", "\n"))]
+        sections = [part for part in sections if part] or [[]]
         head = sections[0]
         field = {k: v for k, v in (ln.split(": ", 1) for ln in head if ": " in ln)}
         names = [ln for ln in head if ": " not in ln]
         item = {
             "class": field.get("Item Class", ""), "rarity": field.get("Rarity", ""), "names": names,
-            "corrupted": any("Corrupted" in s for s in sections), "props": {}, "mods": [],
+            "corrupted": any(ln in ("Corrupted", "Twice Corrupted") for part in sections for ln in part), "props": {}, "mods": [],
         }
         item["category"] = category_of(item["class"])
         full = names[-1] if names else ""
@@ -474,14 +481,23 @@ class Trade:
 
     def price(self, text, skip_account=""):
         """{"each": chaos} for stackables, else {"levels": [...]} from closest to loosest match."""
-        item = self.parse(text)
-        if not item["names"]:
+        rarity = re.search(r"(?m)^Rarity: (\w+)\s*\n(?!-{4,})(.+)$", text.replace("\r\n", "\n"))
+        if not rarity:
             raise TradeError("Can't read this item")
-        if item["rarity"] == "Currency" or "Stack Size" in item["props"]:
-            each = self.stackable(item["names"][0])
+        if rarity[1] == "Currency":  # needs nothing from the trade site
+            each = self.stackable(rarity[2].strip())
             if each:
-                count = re.match(r"[\d,.]+", item["props"].get("Stack Size", "1"))[0]
-                return {"each": each, "count": int(re.sub(r"\D", "", count))}
+                size = re.search(r"Stack Size: (\d[\d,.]*)/", text)
+                return {"each": each, "count": int(re.sub(r"\D", "", size[1])) if size else 1}
+        if rarity[1] == "Quest":
+            raise TradeError("Quest items can't be sold")
+        item = self.parse(text)
+        if item["rarity"] == "Gem":
+            query = {"type": item["base"], "filters": {}}
+            level = re.search(r"(?m)^Level: (\d+)", text)
+            if level:
+                query["filters"] = {"misc_filters": {"filters": {"gem_level": {"min": int(level[1])}}}}
+            return {"levels": [self.level(query, "Same gem", skip_account)], "exact": True}
         if item["rarity"] in ("Unique", "Currency", "Normal") or not item["category"] and not item["mods"]:
             query = {"type": item["base"], "filters": {}}
             if item["rarity"] == "Unique":
