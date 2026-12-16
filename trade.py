@@ -519,6 +519,14 @@ class Trade:
             base["type"] = item["base"]
         groups = [self.group(alternatives, 1) for alternatives in must]
         levels, total = [], len(compared)
+        if item["category"].startswith("weapon") and item["base"] in self.bases():
+            # A weapon's type decides much of its price, so compare with the same type first.
+            need = total if total < 3 else total - 1
+            stats = groups + ([self.group([f for alt in compared for f in alt], need)] if need else [])
+            label = f"Same type, {need + len(must)} of {total + len(must)} stats match"
+            levels.append(self.level({**base, "type": item["base"], "stats": stats}, label, skip_account))
+            if len(levels[0]["listings"]) >= 5:
+                return {"levels": levels, "exact": False}
         floor = max(total - 2, 1 if must or total < 3 else 2)
         for need in range(total, floor - 1, -1) if total else [0]:
             stats = groups + ([self.group([f for alt in compared for f in alt], need)] if need else [])
